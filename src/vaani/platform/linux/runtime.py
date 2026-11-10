@@ -307,6 +307,13 @@ def _run_x11(settings: Settings) -> int:
         on_abort_quiet=controller.abort_quiet,
     )
     controller.hotkeys = hotkeys
+    # Learn misheard names/terms from recent dictations while the user is idle.
+    try:
+        from ...learning import IdleLearner
+
+        IdleLearner(is_busy=lambda: controller.state is not _AppState.IDLE, logger=logger).start()
+    except Exception as exc:
+        logger.warning("event=learn_start_failed detail=%s", type(exc).__name__)
     snap_listener = None
     try:
         log_path = settings.log_dir / "vaani.log"

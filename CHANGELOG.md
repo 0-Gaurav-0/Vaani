@@ -23,6 +23,10 @@ Root causes came from the 48-hour chunk archive, logs, and history.
   Marathi and pasted a Hindi translation; real Hindi came out garbled. Packets
   that Whisper does not label English now go to Gemini 2.5 Flash.
 - No loud chime when dictation stops.
+- Missing final words such as "or not?": a short last packet is sent with
+  six seconds of the audio before it, and repeated words are removed.
+- Learning while idle: Claude Code or Codex reviews recent transcripts;
+  confirmed fixes for misheard names apply to later dictations.
 - Accidental cancel. Esc must be pressed twice within 0.6 seconds.
 - Pill buttons that did not respond. The pill could sit over the GNOME top
   bar, where GNOME Shell receives the clicks. The pill now stays inside the

@@ -200,7 +200,7 @@ def guard_transcription(text: str, prompt: str | None = None) -> str | None:
 # {"sales handy": "Saleshandy", "jev": "Jev"} (keys matched case-insensitively,
 # on word boundaries).
 DEFAULT_VOCAB = {"sales handy": "Saleshandy", "sales handi": "Saleshandy"}
-_VOCAB_CACHE: tuple[float, list[tuple[re.Pattern, str]]] | None = None
+_VOCAB_CACHE: tuple[tuple, list[tuple[re.Pattern, str]]] | None = None
 
 
 def _vocab_rules() -> list[tuple[re.Pattern, str]]:
@@ -209,25 +209,37 @@ def _vocab_rules() -> list[tuple[re.Pattern, str]]:
     import json as _json
 
     path = _Path(os.environ.get("XDG_CONFIG_HOME") or _Path.home() / ".config") / "vaani" / "vocab.json"
+    from .learning import learned_mapping, learned_vocab_path
+
+    learned_path = learned_vocab_path()
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0.0
-    if _VOCAB_CACHE is not None and _VOCAB_CACHE[0] == mtime:
+    try:
+        learned_mtime = learned_path.stat().st_mtime
+    except OSError:
+        learned_mtime = 0.0
+    cache_key = (str(path), mtime, str(learned_path), learned_mtime)
+    if _VOCAB_CACHE is not None and _VOCAB_CACHE[0] == cache_key:
         return _VOCAB_CACHE[1]
-    vocab = dict(DEFAULT_VOCAB)
+    # Keys match case-insensitively, so later sources override by casefold:
+    # built-in < learned while idle (vaani.learning) < the user's own file.
+    vocab: dict[str, tuple[str, str]] = {k.casefold(): (k, v) for k, v in DEFAULT_VOCAB.items()}
+    if learned_mtime:
+        vocab.update({k.casefold(): (k, v) for k, v in learned_mapping().items()})
     if mtime:
         try:
             extra = _json.loads(path.read_text(encoding="utf-8"))
             if isinstance(extra, dict):
-                vocab.update({str(k): str(v) for k, v in extra.items() if str(k).strip()})
+                vocab.update({str(k).casefold(): (str(k), str(v)) for k, v in extra.items() if str(k).strip()})
         except (OSError, ValueError):
             pass
     rules = [
         (re.compile(r"(?<![\w])" + re.escape(k) + r"(?![\w])", re.IGNORECASE), v)
-        for k, v in sorted(vocab.items(), key=lambda kv: -len(kv[0]))
+        for k, v in sorted(vocab.values(), key=lambda kv: -len(kv[0]))
     ]
-    _VOCAB_CACHE = (mtime, rules)
+    _VOCAB_CACHE = (cache_key, rules)
     return rules
 
 

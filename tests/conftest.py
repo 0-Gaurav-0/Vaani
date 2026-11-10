@@ -2,7 +2,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _deterministic_stt_defaults(monkeypatch):
+def _deterministic_stt_defaults(monkeypatch, tmp_path_factory):
     """Unit-test defaults for the dictation pipeline.
 
     * Synthetic tones are (correctly) non-speech to Silero, so tests score
@@ -15,3 +15,6 @@ def _deterministic_stt_defaults(monkeypatch):
     monkeypatch.setenv("VAANI_STT_ALT_MODEL", "off")
     # Non-English packets stay on Whisper unless a test opts in to Gemini.
     monkeypatch.setenv("VAANI_HINDI_GEMINI", "off")
+    # Idle learning: no daemon thread, and never the user's real learned fixes.
+    monkeypatch.setenv("VAANI_LEARN", "off")
+    monkeypatch.setenv("VAANI_DATA_DIR", str(tmp_path_factory.mktemp("vaani-data")))

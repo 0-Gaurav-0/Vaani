@@ -122,6 +122,9 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `VAANI_STT_HEDGE_S` | Seconds before a slow request also asks the backup model; default 2.5 |
 | `VAANI_STT_SPECULATE_S` | Pause before the pending audio is transcribed early; default 1.0, `0` disables |
 | `VAANI_ESC_DOUBLE_S` | Esc double-press window; default 0.6 seconds, `0` restores single-press cancel |
+| `VAANI_LEARN=0` | Turn off learning from recent dictations while idle |
+| `VAANI_LEARN_IDLE_S` | Idle time before a learning run; default 300 seconds |
+| `VAANI_LEARN_AGENT` | `auto` (Claude Code, then Codex), `claude`, or `codex` |
 | `VAANI_HINDI_GEMINI=0` | Keep packets that Whisper does not label English on Whisper (default: send them to Gemini) |
 
 Meeting mode uses the model configured in
@@ -193,6 +196,19 @@ Whisper often labels accented English as Hindi or Marathi and then translates
 it into Hindi; Gemini returns the English that was spoken. These packets take
 about 5 seconds longer. If Gemini fails, the Whisper path runs. Gemini's free
 tier allows Google to use the audio; set `VAANI_HINDI_GEMINI=0` to avoid it.
+
+**Learning from mistakes.** When the desktop has had no keyboard or mouse input
+for five minutes and at least three new dictations exist, Vaani starts a short
+background job (at most five minutes, at most once per 30 minutes). Claude
+Code (`claude -p`, no tools) or, if it fails, Codex (`codex exec`, read-only)
+reviews the new transcripts and proposes fixes for misheard names and terms.
+Vaani accepts a fix only if the wrong form appears in the transcripts and is
+not an ordinary dictionary word, or if re-transcribing the recorded audio
+with the proposed term confirms it. Accepted fixes go to
+`~/.local/share/vaani/learned_vocab.json` and apply to later dictations;
+`~/.config/vaani/vocab.json` overrides them. Each run is logged in
+`~/.local/share/vaani/learning/learn.log`. Transcripts go to the agent's
+provider (Anthropic or OpenAI).
 
 A single Esc press does not cancel: Esc is read globally, and a press meant
 for another app used to delete the dictation. Press Esc twice to cancel.
