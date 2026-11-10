@@ -23,12 +23,16 @@ from ...indicator_protocol import (
 
 SOUNDS = {
     "start": "/usr/share/sounds/freedesktop/stereo/message.oga",
-    "stop": "/usr/share/sounds/freedesktop/stereo/button-pressed.oga",
+    # Stop/processing are silent: the pill already shows it. These cues used
+    # button-pressed.oga, which Ubuntu 24.04's sound theme no longer ships,
+    # so every stop fell back to the theme's "complete" chime, the loudest
+    # cue (Yaru complete.oga: peak -2 dBFS, ~1 s) right as dictation ended.
+    "stop": None,
+    "processing": None,
     # success/paste intentionally silent — paste already confirms visually.
     "success": None,
     "busy": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
     "failure": "/usr/share/sounds/freedesktop/stereo/dialog-error.oga",
-    "processing": "/usr/share/sounds/freedesktop/stereo/button-pressed.oga",
     "paste": None,
     # 1 minute before the recording cap.
     "warn": "/usr/share/sounds/freedesktop/stereo/dialog-information.oga",
@@ -51,7 +55,7 @@ _DEFAULT_MESSAGES = {
 # Answer phase has its own auto-dismiss in the indicator; no answer cue here.
 # "dismiss": hide the pill without a sound (dictation dropped by the meeting shortcut).
 _DISMISS_CUES = frozenset({"success", "failure", "busy", "paste", "stop", "dismiss"})
-_SILENT_CUES = frozenset({"success", "paste", "dismiss"})
+_SILENT_CUES = frozenset({"success", "paste", "dismiss", "stop", "processing"})
 _SESSION_ENV_KEYS = frozenset(
     {
         "PATH",
@@ -319,9 +323,15 @@ class LinuxFeedback:
         return self._play_sound(cue)
 
     def _play_sound(self, cue: str) -> bool:
-        path = SOUNDS.get(cue)
+        # Error categories ("network", "quota", ...) used to have no sound file
+        # and fell through to the loud "complete" chime; they are failures.
+        if cue not in SOUNDS:
+            cue = "failure"
+        path = SOUNDS[cue]
+        if path is None:
+            return True
         try:
-            if path and Path(path).is_file():
+            if Path(path).is_file():
                 result = self.runner(
                     [self.paplay, path],
                     shell=False,
@@ -335,8 +345,9 @@ class LinuxFeedback:
         except Exception:
             pass
         try:
+            # Same theme event as the missing file, never "complete".
             result = self.runner(
-                ["canberra-gtk-play", "-i", "complete"],
+                ["canberra-gtk-play", "-i", Path(path).stem],
                 shell=False,
                 check=False,
                 stdout=subprocess.DEVNULL,
