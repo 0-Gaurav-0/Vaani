@@ -624,6 +624,37 @@ def hindi_gemini_enabled() -> bool:
     return flag not in {"0", "false", "no", "off"}
 
 
+CONTEXT_PROMPT_CHARS = 200
+
+
+def context_prompt(context: str | None) -> str | None:
+    """Whisper prompt from the previous packet's text, or None.
+
+    A packet heard alone loses context: the final "or not?" (1.4 s) came
+    back as "Понятно." or "Connect."; with the previous packet's text as
+    prompt it came back as "or not?" in 3 of 3 runs (2026-11-10). Only
+    English context is sent; Latin Hinglish could push Whisper toward a
+    different script or a translation.
+    """
+    text = " ".join((context or "").split())
+    if not text or not looks_like_english_prose(text):
+        return None
+    if len(text) > CONTEXT_PROMPT_CHARS:
+        text = text[-CONTEXT_PROMPT_CHARS:]
+        text = text.split(" ", 1)[1] if " " in text else text
+    return text
+
+
+def echoes_context(text: str, prompt: str) -> bool:
+    """True when Whisper returned (a run of) its context instead of new audio."""
+    words = re.findall(r"[\w']+", (text or "").casefold())
+    ctx = re.findall(r"[\w']+", (prompt or "").casefold())
+    if len(words) < 4 or len(words) > len(ctx):
+        return False
+    n = len(words)
+    return any(ctx[i : i + n] == words for i in range(len(ctx) - n + 1))
+
+
 def alt_transcription_model(primary: str) -> str | None:
     """``VAANI_STT_ALT_MODEL``: backup model id, or ``off``."""
     alt = os.environ.get("VAANI_STT_ALT_MODEL", ALT_TRANSCRIPTION_MODEL).strip()
@@ -965,8 +996,12 @@ class GroqClient:
         cancel: Event | None = None,
         delete_audio: bool = False,
         parallel: bool = False,
+        context: str | None = None,
     ) -> TranscriptResult:
         """Latin Hinglish + English mix via parallel Whisper en+hi + pick.
+
+        ``context``: text of the previous dictation packet, sent to Whisper as
+        its prompt (see :func:`context_prompt`).
 
         ``parallel``: start the Hindi pass alongside English instead of after it
         (assistant mode — short, often Hinglish commands; saves one round trip).
@@ -1020,7 +1055,7 @@ class GroqClient:
                         )
 
             if not parallel and stt_lang_mode() == "auto":
-                return self._transcribe_auto(path, key, cancel=cancel, started=started)
+                return self._transcribe_auto(path, key, cancel=cancel, started=started, context=context)
 
             # English first (1 API call). Hindi only when English is weak /
             # Hinglish-ish — parallel en+hi was burning free-tier RPM and
@@ -1183,7 +1218,7 @@ class GroqClient:
         return TranscriptResult(final, "en" if looks_like_english_prose(final) else "hi")
 
     def _transcribe_auto(
-        self, path: Path, key: str, *, cancel: Event | None, started: float
+        self, path: Path, key: str, *, cancel: Event | None, started: float, context: str | None = None
     ) -> TranscriptResult:
         """One Whisper call with language auto-detect.
 
@@ -1193,16 +1228,19 @@ class GroqClient:
         romanized to everyday Latin Hinglish. Whisper often labels Hinglish as
         Urdu (Arabic script) or another language — retry forced Hindi then.
         """
-        res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=None)
+        prompt = context_prompt(context)
+        res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=prompt)
+        if prompt and echoes_context(res.text or "", prompt):
+            self._logger.info("event=stt_context_echo retry=no_prompt")
+            res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=None)
         text = (res.text or "").strip()
         lang = _normalize_lang(res.language)
         reason = f"auto_{lang or 'unknown'}"
         latin = bool(text) and not _ARABIC_SCRIPT_RE.search(text) and not has_devanagari(text)
-        if lang not in {"en", "hi"} and latin and len(text.split()) <= 2:
-            # 2026-11 archive: one- and two-word Latin outputs under a foreign
-            # label ("Kjell", "The", "The first") were noise, never speech.
-            self._logger.info("event=groq_transcribe_pick provider=groq reason=%s_short_dropped chars=0", reason)
-            return TranscriptResult("", None)
+        # Short packets get random language labels: a final "Or not?" came back
+        # as Portuguese and was dropped by a rule that removed 1-2 word outputs
+        # under foreign labels (v2026.11.10). VAD already keeps noise out, so
+        # short English text is kept like any other English text.
         if lang not in {"en", "hi"} and latin and looks_like_english_prose(text) and _hinglish_density(text) < 0.12:
             # Whisper labels accented English "Norwegian Nynorsk", "Welsh"... The
             # old forced-Hindi retry with a Hindi prompt turned these packets

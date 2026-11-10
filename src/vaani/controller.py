@@ -305,10 +305,14 @@ class Controller:
             return
         cancel = self._cancel
 
-        def transcribe(chunk: Path) -> str:
+        with_context = _accepts_kwarg(transcribe_h, "context")
+
+        def transcribe(chunk: Path, context: str | None = None) -> str:
             key = self.key_provider()
             if not key:
                 raise RuntimeError("API key required")
+            if with_context and context:
+                return transcribe_h(chunk, key, cancel=cancel, delete_audio=False, context=context).text
             return transcribe_h(chunk, key, cancel=cancel, delete_audio=False).text
 
         archive = None

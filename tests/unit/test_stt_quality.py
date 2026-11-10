@@ -55,15 +55,16 @@ def test_mislabeled_english_is_kept_without_hindi_retry(tmp_path):
     assert out.text == "so this is the way we should do the warm up"
 
 
-def test_one_word_noise_under_foreign_label_is_dropped(tmp_path):
+def test_short_final_words_under_foreign_label_are_kept(tmp_path):
+    """Regression: the last packet "Or not?" was labelled Portuguese and dropped."""
     calls = []
 
     def fake(audio, key, *, language=None, **_):
         calls.append(language)
-        return TranscriptResult("Kjell", "norwegian nynorsk")
+        return TranscriptResult("Or not?", "portuguese")
 
     out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
-    assert out.text == "" and calls == [None]
+    assert out.text == "Or not?" and calls == [None]
 
 
 # ---- backup model (separate Groq quota) --------------------------------------
@@ -212,3 +213,39 @@ def test_english_packet_never_calls_gemini(tmp_path, monkeypatch):
 
     out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
     assert out.text == "Can you check the dashboard today?" and calls == []
+
+
+# ---- previous packet's text as Whisper context ---------------------------------
+
+def test_context_prompt_uses_english_tail_only():
+    from vaani.groq import context_prompt
+
+    assert context_prompt(None) is None
+    assert context_prompt("mujhe kal ki meeting ke baare mein batao yaar") is None  # Hinglish
+    long = "we should check this with the team and then decide " * 6 + "is that even possible"
+    out = context_prompt(long)
+    assert out.endswith("is that even possible") and len(out) <= 200 and not out.startswith(" ")
+
+
+def test_echoes_context():
+    from vaani.groq import echoes_context
+
+    prompt = "then give it the correct answer and then from it it will learn is that even possible"
+    assert echoes_context("it will learn is that even possible", prompt)
+    assert not echoes_context("or not?", prompt)
+    assert not echoes_context("so we should fix that as well today", prompt)
+
+
+def test_packet_context_is_sent_and_echo_is_retried(tmp_path):
+    seen = []
+
+    def fake(audio, key, *, language=None, prompt=None, **_):
+        seen.append(prompt)
+        if prompt:
+            return TranscriptResult("it will learn is that even possible", "english")  # echo
+        return TranscriptResult("or not?", "russian")
+
+    ctx = "then give it the correct answer and then from it it will learn is that even possible"
+    out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k", context=ctx)
+    assert seen == [ctx, None]
+    assert out.text == "or not?"

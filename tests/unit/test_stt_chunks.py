@@ -81,7 +81,7 @@ def test_chunker_transcribes_packets_and_tail(tmp_path):
         return next(texts)
 
     c = ChunkedTranscriber(
-        path, transcribe, min_chunk_s=1.0, max_chunk_s=30, speculate_s=0, poll_s=0.01, workers=1
+        path, transcribe, min_chunk_s=1.0, max_chunk_s=30, speculate_s=0, overlap_s=0, poll_s=0.01, workers=1
     ).start()
     deadline = time.monotonic() + 3
     while c.chunks < 2 and time.monotonic() < deadline:
@@ -101,7 +101,7 @@ def test_chunker_never_uploads_a_packet_without_speech(tmp_path):
         return f"part{len(calls)}"
 
     c = ChunkedTranscriber(
-        path, transcribe, min_chunk_s=0.5, max_chunk_s=30, pause_s=0.3, speculate_s=0, poll_s=0.01
+        path, transcribe, min_chunk_s=0.5, max_chunk_s=30, pause_s=0.3, speculate_s=0, overlap_s=0, poll_s=0.01
     ).start()
     deadline = time.monotonic() + 3
     while c.chunks < 2 and time.monotonic() < deadline:
@@ -123,7 +123,7 @@ def test_failed_packet_falls_back_to_whole_file(tmp_path):
     def transcribe(chunk: Path) -> str:
         raise GroqError("network")
 
-    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, speculate_s=0, poll_s=0.01).start()
+    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, speculate_s=0, overlap_s=0, poll_s=0.01).start()
     time.sleep(0.1)
     assert c.finish(path) is None
 
@@ -168,3 +168,52 @@ def test_speculation_dropped_when_user_keeps_talking(tmp_path):
         fh.write(_tone(1.0))
     # Short clip and the speculation is stale: the caller transcribes the file.
     assert c.finish(path) is None
+
+
+def test_overlap_remainder_cuts_words_already_transcribed():
+    from vaani.stt_chunks import overlap_remainder
+
+    prev = "then give it the correct answer and then from it it will learn is that even possible"
+    heard = "ect answer and then from it it will learn is that even possible or not"
+    assert overlap_remainder(prev, heard) == "or not"
+    assert overlap_remainder(prev, "or not?") is None  # nothing to align: not trusted
+    assert overlap_remainder(prev, "something completely different here") is None
+    assert overlap_remainder(prev, "it will learn is that even possible") is None  # nothing new
+
+
+def _short_packet_setup(tmp_path, monkeypatch, overlap_answer):
+    from concurrent.futures import Future
+
+    from vaani.stt_chunks import FRAME_BYTES, FRAME_S
+
+    path = _wav(tmp_path / "rec.wav", _tone(8.0) + _tone(1.0))
+    c = ChunkedTranscriber(path, lambda p: "x", speculate_s=0)
+    c._feed()
+    done = Future()
+    done.set_result("then give it the correct answer and then from it it will learn is that even possible")
+    split = int(round(8.0 / FRAME_S))
+    c._futures, c._bounds = [done], [(0, split)]
+    sends = []
+
+    def fake_send(pcm, probs, label, context=None):
+        sends.append((label, len(pcm), context))
+        return overlap_answer if label.endswith("+overlap") else "alone answer"
+
+    monkeypatch.setattr(c, "_send", fake_send)
+    pcm = c._read(split * FRAME_BYTES)
+    return c, pcm, list(c.probs[split:]), sends, FRAME_BYTES, FRAME_S
+
+
+def test_short_packet_is_heard_with_previous_audio(tmp_path, monkeypatch):
+    c, pcm, probs, sends, fb, fs = _short_packet_setup(
+        tmp_path, monkeypatch, "answer and then from it it will learn is that even possible or not"
+    )
+    assert c._transcribe_packet(pcm, probs, "1", 1) == "or not"
+    assert sends == [("1+overlap", len(pcm) + int(round(6.0 / fs)) * fb, None)]
+
+
+def test_unaligned_overlap_falls_back_to_packet_with_text_context(tmp_path, monkeypatch):
+    c, pcm, probs, sends, _fb, _fs = _short_packet_setup(tmp_path, monkeypatch, "Понятно")
+    assert c._transcribe_packet(pcm, probs, "1", 1) == "alone answer"
+    assert [s[0] for s in sends] == ["1+overlap", "1"]
+    assert sends[1][2].endswith("is that even possible")  # previous text as context

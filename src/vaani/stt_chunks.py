@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -53,6 +54,11 @@ PAUSE_S = 0.45
 SPECULATE_PAUSE_S = 1.0
 MIN_PACKET_SPEECH_S = 0.3  # a pause only ends (or speculates) a packet with this much speech
 MIN_TAIL_S = 0.25
+# A packet with less speech than this waits for the previous packet's text
+# (its context) up to CONTEXT_WAIT_S; longer packets use it only if ready.
+SHORT_PACKET_SPEECH_S = 4.0
+CONTEXT_WAIT_S = 3.0
+OVERLAP_S = 6.0  # previous-packet audio sent with a short packet
 POLL_S = 0.25
 WORKERS = 2  # a slow request must not hold up the next packet
 # Below this a frame counts as pause (Silero's usual "negative" threshold).
@@ -132,6 +138,34 @@ def find_cut(
     return None
 
 
+def _words(text: str) -> list[str]:
+    return [w for w in (re.sub(r"[^\w']", "", t).casefold() for t in text.split())]
+
+
+def overlap_remainder(prev_text: str, heard: str) -> str | None:
+    """Words of ``heard`` after the end of ``prev_text`` (None if not aligned).
+
+    ``heard`` transcribes the end of the previous packet plus a short new
+    packet. The match must cover the last words of ``prev_text`` (allowing
+    two differing words at its very end) and at least three words.
+    """
+    import difflib
+
+    raw = heard.split()
+    if not raw:
+        return None
+    # Punctuation-only tokens normalize to "" and must not match each other.
+    prev = [w or "\x01" for w in _words(prev_text)][-25:]
+    got = [w or "\x02" for w in _words(heard)]
+    blocks = [b for b in difflib.SequenceMatcher(None, prev, got, autojunk=False).get_matching_blocks() if b.size]
+    if not blocks or sum(b.size for b in blocks) < 3:
+        return None
+    last = blocks[-1]
+    if last.a + last.size < len(prev) - 2:
+        return None
+    return " ".join(raw[last.b + last.size :]).strip() or None
+
+
 def trailing_pause(probs: list[float], start: int = 0) -> int:
     """Frames of pause at the end of ``probs`` (not before ``start``)."""
     run = 0
@@ -159,6 +193,7 @@ class ChunkedTranscriber:
         max_chunk_s: float = MAX_CHUNK_S,
         pause_s: float = PAUSE_S,
         speculate_s: float | None = None,
+        overlap_s: float = OVERLAP_S,
         poll_s: float = POLL_S,
         workers: int = WORKERS,
         logger: logging.Logger = LOGGER,
@@ -167,12 +202,22 @@ class ChunkedTranscriber:
     ):
         self.path = Path(wav_path)
         self._transcribe = transcribe
+        try:
+            import inspect
+
+            params = inspect.signature(transcribe).parameters
+            self._accepts_context = "context" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            self._accepts_context = False
         self.min_frames = max(1, int(round(min_chunk_s / FRAME_S)))
         self.max_frames = max(self.min_frames, int(round(max_chunk_s / FRAME_S)))
         self.pause_frames = max(1, int(round(pause_s / FRAME_S)))
         spec_s = speculate_pause_s() if speculate_s is None else speculate_s
         self.spec_frames = int(round(spec_s / FRAME_S)) if spec_s > 0 else 0
         self.trail_frames = int(round(vad.TRAIL_PAD_S / FRAME_S))
+        self.overlap_frames = max(0, int(round(overlap_s / FRAME_S)))
         self.poll_s = poll_s
         self._logger = logger
         self._archive = archive
@@ -187,6 +232,7 @@ class ChunkedTranscriber:
         self._feed_lock = threading.Lock()
         self._stop = threading.Event()
         self._futures: list[Future] = []
+        self._bounds: list[tuple[int, int]] = []  # frame range of each packet
         self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="vaani-stt-chunk")
         self._spec: _Speculation | None = None
         # Two slots: a newer speculation must not queue behind an older one.
@@ -252,8 +298,22 @@ class ChunkedTranscriber:
         if self._archive is not None:
             self._archive.save_text(index, text)
 
-    def _transcribe_packet(self, pcm: bytes, probs: list[float], label: str) -> str | None:
-        """Speech-only upload of one packet; None when it holds no speech."""
+    def _previous_text(self, index: int) -> str | None:
+        """Text of the packet before ``index``; waits up to CONTEXT_WAIT_S."""
+        if index <= 0 or index > len(self._futures):
+            return None
+        try:
+            return self._futures[index - 1].result(timeout=CONTEXT_WAIT_S) or None
+        except Exception:
+            return None
+
+    def _call(self, chunk: Path, context: str | None) -> str:
+        if context and self._accepts_context:
+            return self._transcribe(chunk, context=context)
+        return self._transcribe(chunk)
+
+    def _send(self, pcm: bytes, probs: list[float], label: str, context: str | None = None) -> str | None:
+        """Speech-only upload; None when ``pcm`` holds no speech."""
         send = pcm
         if self._prune:
             speech = vad.plan(probs, reliable=self._reliable)
@@ -269,7 +329,7 @@ class ChunkedTranscriber:
         started = time.monotonic()
         text = ""
         try:
-            text = (self._transcribe(chunk) or "").strip()
+            text = (self._call(chunk, context) or "").strip()
         finally:
             try:
                 chunk.unlink(missing_ok=True)
@@ -285,12 +345,50 @@ class ChunkedTranscriber:
         )
         return text
 
+    def _transcribe_packet(
+        self, pcm: bytes, probs: list[float], label: str, index: int | None = None
+    ) -> str | None:
+        """Transcribe one packet; None when it holds no speech.
+
+        A short packet that follows another is heard with the last
+        ``OVERLAP_S`` of the previous packet's audio, and the words that
+        packet already produced are cut from the answer (see
+        :func:`overlap_remainder`). Heard alone, a final "or not?" came back
+        as "Понятно.", "Connect." or "o neto"; with the overlap it came back
+        as "or not" in 3 of 3 runs. If the words cannot be aligned, the packet
+        is sent alone with the previous text as Whisper context.
+        """
+        index = len(self._futures) if index is None else index
+        if (
+            not self._prune
+            or not self.overlap_frames
+            or vad.speech_seconds(probs) >= SHORT_PACKET_SPEECH_S
+            or index <= 0
+        ):
+            return self._send(pcm, probs, label)
+        if not vad.has_speech(probs):
+            return self._send(pcm, probs, label)  # logs the skip
+        prev_text = self._previous_text(index)
+        if prev_text and index - 1 < len(self._bounds):
+            ps, pe = self._bounds[index - 1]
+            ov = min(self.overlap_frames, pe - ps)
+            prev_pcm = self._read((pe - ov) * FRAME_BYTES, pe * FRAME_BYTES)
+            prev_probs = list(self._stream.probs[pe - ov : pe])
+            if len(prev_pcm) == ov * FRAME_BYTES and len(prev_probs) == ov:
+                heard = self._send(prev_pcm + pcm, prev_probs + probs, f"{label}+overlap")
+                rest = overlap_remainder(prev_text, heard or "")
+                if rest:
+                    self._logger.info("event=stt_overlap_used packet=%s chars=%s", label, len(rest))
+                    return rest
+                self._logger.info("event=stt_overlap_unaligned packet=%s", label)
+        return self._send(pcm, probs, label, context=prev_text)
+
     def _job(self, index: int, pcm: bytes, probs: list[float]) -> str:
         self._keep_audio(index, pcm)
         text: str | None = None
         done = False
         try:
-            text = self._transcribe_packet(pcm, probs, str(index))
+            text = self._transcribe_packet(pcm, probs, str(index), index)
             done = True
             return text or ""
         finally:
@@ -300,6 +398,7 @@ class ChunkedTranscriber:
         pcm = self._read(start * FRAME_BYTES, end * FRAME_BYTES)
         probs = list(self._stream.probs[start:end])
         index = len(self._futures)
+        self._bounds.append((start, end))
         self._futures.append(self._pool.submit(self._job, index, pcm, probs))
 
     def _speculate(self) -> None:
