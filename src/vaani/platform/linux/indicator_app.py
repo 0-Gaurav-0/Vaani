@@ -5,8 +5,10 @@ cairo; Mutter on X11 cannot blur behind client windows, so the glass is faked.
 Positions via X11 (python-xlib or ctypes libX11) as an override-redirect window
 so Mutter cannot leave it stuck at (0,0). Defaults to center-bottom of the
 primary monitor; position is remembered relative to its monitor so display
-hotplug keeps the pill where it was. Near the top/bottom edge the pill is
-landscape; elsewhere it turns portrait.
+hotplug keeps the pill where it was. Every placement is clamped to the monitor
+work area: on X11 GNOME Shell owns input over its top bar even above
+override-redirect windows, so a pill drawn there cannot be clicked. Near the
+top/bottom edge the pill is landscape; elsewhere it turns portrait.
 """
 from __future__ import annotations
 
@@ -38,6 +40,9 @@ BAR_COUNT = 22
 HIT_PAD = 36
 # Pointer travel before a press turns into a drag instead of a click.
 DRAG_THRESHOLD = 4.0
+# A press that starts on a button gets more slack: TrackPoint / clickpad
+# jitter while clicking must stay a click, not become a tiny drag.
+BUTTON_DRAG_THRESHOLD = 10.0
 # Pill center within this fraction of the monitor height from the top or
 # bottom edge ⇒ landscape; anywhere else ⇒ portrait. Hysteresis stops flicker.
 EDGE_BAND = 0.26
@@ -45,6 +50,11 @@ EDGE_HYSTERESIS = 0.03
 # Ignore clicks right after the pill maps — Mutter/GTK sometimes delivers a
 # ghost press on the left cancel pad ~1s after spawn (kills snap sessions).
 CLICK_GRACE_S = 0.75
+# Stop while recording only has to outlast the 200 ms appear animation. The
+# pill reappears where it was last clicked and a Fn+TrackPoint start does not
+# move the pointer, so a deliberate stop can land well inside 0.75 s. The
+# ghost press hits the left pad, which keeps the full guard.
+STOP_CLICK_GRACE_S = 0.25
 ANSWER_AUTO_DISMISS_MS = 9000
 ANSWER_CLARIFY_DISMISS_MS = 45000
 ANSWER_LEAVE_DISMISS_MS = 5000
@@ -169,6 +179,82 @@ def _clamp_to_monitors(
         return int(x), int(y)
     mx, my, mw, mh = rects[_pick_monitor(rects, x + w / 2.0, y + h / 2.0, primary)]
     return _clamp_pos(x, y, mx, my, mw, mh, w=w, h=h)
+
+
+def _rect_intersect(a: Rect, b: Rect) -> Rect | None:
+    """Overlap of two (x, y, w, h) rects; None when they do not overlap."""
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def _net_workarea_rect(values: list[int], desktop: int = 0) -> Rect | None:
+    """(x, y, w, h) for ``desktop`` from a _NET_WORKAREA CARDINAL list."""
+    vals = [int(v) for v in values]
+    if len(vals) < 4:
+        return None
+    if desktop < 0 or len(vals) < 4 * (desktop + 1):
+        desktop = 0
+    x, y, w, h = vals[4 * desktop : 4 * desktop + 4]
+    return (x, y, w, h) if w > 0 and h > 0 else None
+
+
+def _workarea_or(mon: Any, geo: Rect, net_workarea: Any = None) -> Rect:
+    """Monitor work area (geometry minus top bar / fixed-dock struts), else ``geo``.
+
+    GNOME Shell on X11 owns input over its chrome even above override-redirect
+    windows: a pill drawn over the top bar looks clickable, but every press
+    there goes to the Shell. Order: the GdkX11 per-monitor work area, then
+    ``net_workarea`` (the _NET_WORKAREA rect, or a callable returning it, read
+    only when needed) intersected with the monitor, then the full geometry.
+    """
+    area: Rect | None = None
+    try:
+        wa = mon.get_workarea()  # GdkX11.X11Monitor only (GTK 4.14 has it)
+        area = _rect_intersect((int(wa.x), int(wa.y), int(wa.width), int(wa.height)), geo)
+    except Exception:
+        area = None
+    if area is None and net_workarea is not None:
+        try:
+            net = net_workarea() if callable(net_workarea) else net_workarea
+            if net:
+                area = _rect_intersect((int(net[0]), int(net[1]), int(net[2]), int(net[3])), geo)
+        except Exception:
+            area = None
+    return area if area is not None else geo
+
+
+def _clamp_into_workarea(
+    x: int, y: int, w: int, h: int, rects: list[Rect], works: list[Rect], primary: int = 0
+) -> tuple[int, int]:
+    """Keep the content inside the work area of the monitor its center is on.
+
+    The monitor is picked by full geometry, so a pill in the top-bar band still
+    belongs to the monitor it is on; the clamp then uses that monitor's work
+    area (``works``, same order as ``rects``), falling back to its geometry.
+    """
+    if not rects:
+        return int(x), int(y)
+    i = _pick_monitor(rects, x + w / 2.0, y + h / 2.0, primary)
+    area = works[i] if i < len(works) else rects[i]
+    if area[2] <= 0 or area[3] <= 0:
+        area = rects[i]
+    return _clamp_pos(x, y, area[0], area[1], area[2], area[3], w=w, h=h)
+
+
+def _drag_threshold(on_button: bool) -> float:
+    """Pointer travel before a press becomes a drag (more slack on a button)."""
+    return BUTTON_DRAG_THRESHOLD if on_button else DRAG_THRESHOLD
+
+
+def _click_grace(button: Any, phase: str) -> float:
+    """Seconds after the pill shows or changes phase before a click counts."""
+    if button == "right" and phase == "recording":
+        return STOP_CLICK_GRACE_S
+    return CLICK_GRACE_S
 
 
 def _default_pos(
@@ -604,6 +690,24 @@ class _X11:
             return str(dpy.xrandr_get_output_info(out, 0).name)
         except Exception:
             return None
+
+    def net_workarea(self) -> Rect | None:
+        """_NET_WORKAREA of the current desktop, root coordinates (xlib only)."""
+        if self._mode != "xlib":
+            return None
+        try:
+            _display, X = self._xlib
+            dpy = self._display()
+            root = dpy.screen().root
+            prop = root.get_full_property(dpy.intern_atom("_NET_WORKAREA"), X.AnyPropertyType)
+            cur = root.get_full_property(
+                dpy.intern_atom("_NET_CURRENT_DESKTOP"), X.AnyPropertyType
+            )
+            desktop = int(cur.value[0]) if cur is not None and len(cur.value) else 0
+            return _net_workarea_rect(list(prop.value) if prop is not None else [], desktop)
+        except Exception:
+            return None
+
     def _toplevel_xlib(self, dpy, xid: int):
         root = dpy.screen().root
         win = dpy.create_resource_object("window", int(xid))
@@ -744,8 +848,11 @@ def run_gtk(
         area.set_content_height(HEIGHT + 2 * P)
         win.set_child(area)
 
-        def monitors() -> tuple[list[str], list[Rect], int]:
-            """(connector names, geometries, primary index) of current monitors."""
+        def monitors(mons: list | None = None) -> tuple[list[str], list[Rect], int]:
+            """(connector names, geometries, primary index) of current monitors.
+
+            ``mons``, when given, receives the GdkMonitor of each entry, in order.
+            """
             names: list[str] = []
             rects: list[Rect] = []
             primary_mon = None
@@ -765,6 +872,8 @@ def run_gtk(
                         primary = len(rects)
                     names.append(str(mon.get_connector() or f"mon{i}"))
                     rects.append((int(geo.x), int(geo.y), int(geo.width), int(geo.height)))
+                    if mons is not None:
+                        mons.append(mon)
             except Exception:
                 pass
             if not rects:
@@ -779,6 +888,33 @@ def run_gtk(
             names, rects, primary = monitors()
             i = _pick_monitor(rects, cx, cy, primary)
             return names[i], rects[i]
+
+        # Per-monitor work areas, cached per monitor layout: GDK reads root
+        # properties on every query and place() runs on every drag frame.
+        # check_monitors() refreshes them (struts can appear after login).
+        work_cache: dict[str, Any] = {"key": None, "works": []}
+
+        def work_layout(refresh: bool = False) -> tuple[list[Rect], list[Rect], int]:
+            """(geometries, work areas, primary index), aligned by index."""
+            mons: list = []
+            _names, rects, primary = monitors(mons)
+            if len(mons) != len(rects):  # "default" fallback layout
+                work_cache["key"], work_cache["works"] = None, list(rects)
+                return rects, list(rects), primary
+            key = tuple(rects)
+            if refresh or work_cache["key"] != key:
+                net: list = []
+
+                def net_workarea() -> Rect | None:
+                    if not net:  # one root-property read, only if GDK has none
+                        net.append(x11.net_workarea())
+                    return net[0]
+
+                work_cache["works"] = [
+                    _workarea_or(mon, rect, net_workarea) for mon, rect in zip(mons, rects)
+                ]
+                work_cache["key"] = key
+            return rects, list(work_cache["works"]), primary
 
         names0, rects0, primary0 = monitors()
         layout = _load_layout(position_path)
@@ -897,11 +1033,15 @@ def run_gtk(
             x11.prepare(xid)
             if state.get("hidden"):
                 return x11.move(xid, OFFSCREEN[0], OFFSCREEN[1])
-            _names, rects, primary = monitors()
+            # Every show / drag / relayout lands here. Clamp to the work area,
+            # not the full monitor: the Shell owns input over its top bar even
+            # above this override-redirect window. Saved spots stay relative
+            # to the full geometry (persist_position / relayout_for_monitors).
+            rects, works, primary = work_layout()
             w, h = size()
             px_ = int(state["x"] if x is None else x)
             py_ = int(state["y"] if y is None else y)
-            px_, py_ = _clamp_to_monitors(px_, py_, w, h, rects, primary)
+            px_, py_ = _clamp_into_workarea(px_, py_, w, h, rects, works, primary)
             state["x"], state["y"] = px_, py_
             ok = x11.move(xid, px_ - P, py_ - P)
             if ok:
@@ -973,6 +1113,16 @@ def run_gtk(
             names, rects, _primary = monitors()
             sig = (tuple(names), tuple(rects))
             if sig == state.get("monitor_sig"):
+                # Same displays, but struts can change (the Shell publishes
+                # them after login; dock pinned): refresh, re-clamp if moved.
+                before = list(work_cache["works"])
+                _rects, works, _p = work_layout(refresh=True)
+                if (
+                    works != before
+                    and not state.get("hidden")
+                    and float(state.get("anim_progress", 1.0)) >= 1.0
+                ):
+                    place()
                 return
             state["monitor_sig"] = sig
             relayout_for_monitors()
@@ -1040,7 +1190,7 @@ def run_gtk(
             state["hidden_phase"] = None
             state["shown_at"] = time.monotonic()
             state["session"] = read_session(session_file)
-            state["click_armed_at"] = time.monotonic() + CLICK_GRACE_S
+            state["click_armed_since"] = time.monotonic()
             x11.forget()
             # Mutter can ignore the first configure — same retries as startup.
             for delay in (0, 40, 120):
@@ -1737,11 +1887,14 @@ def run_gtk(
             """A press released without moving: button / option / dismiss."""
             if state.get("hidden"):
                 return
-            armed_at = float(state.get("click_armed_at") or 0.0)
-            if time.monotonic() < armed_at:
-                return
             phase = read_phase(phase_path)
-            if phase == "answer" or state.get("answer_active"):
+            answering = phase == "answer" or bool(state.get("answer_active"))
+            button = None if answering else _button_at(ex, ey)
+            # Ghost-press guard after show / phase change; shorter for stop.
+            armed_since = float(state.get("click_armed_since") or 0.0)
+            if time.monotonic() - armed_since < _click_grace(button, phase):
+                return
+            if answering:
                 if state.get("anim_mode") == "collapse":
                     return
                 if _answer_progress() < 0.85:
@@ -1770,7 +1923,6 @@ def run_gtk(
                 # No option hit — dismiss card.
                 _dismiss_answer_ui()
                 return
-            button = _button_at(ex, ey)
             if button == "left" and MEETING:
                 _press("left")
                 _request("resume" if _paused() else "pause")
@@ -1783,7 +1935,8 @@ def run_gtk(
                 _request("cancel" if phase == "processing" else "stop")
 
         # One gesture for click + drag: a press is a click unless the pointer
-        # travels past DRAG_THRESHOLD, so the pill can be grabbed anywhere —
+        # travels past DRAG_THRESHOLD (BUTTON_DRAG_THRESHOLD when the press
+        # starts on a button), so the pill can be grabbed anywhere —
         # including on its buttons — without firing them.
         drag = Gtk.GestureDrag()
         drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -1795,6 +1948,8 @@ def run_gtk(
             ptr = x11.pointer()
             _dbg(f"drag_begin start={start_x:.0f},{start_y:.0f} ptr={ptr} pos={state['x']},{state['y']}")
             x0, y0 = int(state["x"]), int(state["y"])
+            answering = _answering()
+            button = None if answering else _button_at(ex, ey)
             state["drag"] = {
                 "start": (ex, ey),
                 "moved": False,
@@ -1802,9 +1957,11 @@ def run_gtk(
                 # Where on the pill it was grabbed; root pointer − grab = position.
                 "grab": (ptr[0] - x0, ptr[1] - y0) if ptr else (ex, ey),
                 "pending": False,
+                # More slack on ✕ / ■ so click jitter cannot become a drag.
+                "threshold": _drag_threshold(button is not None),
             }
-            if not _answering():
-                state["held"] = _button_at(ex, ey)
+            if not answering:
+                state["held"] = button
             area.queue_draw()
 
         def apply_drag() -> bool:
@@ -1849,7 +2006,7 @@ def run_gtk(
             if not isinstance(d, dict):
                 return
             if not d["moved"]:
-                if math.hypot(offset_x, offset_y) < DRAG_THRESHOLD:
+                if math.hypot(offset_x, offset_y) < float(d.get("threshold", DRAG_THRESHOLD)):
                     return
                 d["moved"] = True
                 state["held"] = None
@@ -1970,7 +2127,7 @@ def run_gtk(
                         _reset_to_pill()
                 state["last_phase"] = phase
                 if phase in {"recording", "processing"}:
-                    state["click_armed_at"] = time.monotonic() + CLICK_GRACE_S
+                    state["click_armed_since"] = time.monotonic()
             if phase == "answer":
                 _enter_answer_phase()
                 _refresh_answer_payload()
@@ -2006,7 +2163,7 @@ def run_gtk(
         win.connect("realize", on_realize)
         win.connect("close-request", on_close)
         GLib.timeout_add(33, tick)
-        state["click_armed_at"] = time.monotonic() + CLICK_GRACE_S
+        state["click_armed_since"] = time.monotonic()
         set_content_size(*pill_size())
         # Starts hidden (offscreen, click-through) when prewarmed with phase=idle.
         win.present()
