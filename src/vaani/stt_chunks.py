@@ -1,67 +1,77 @@
 """Transcribe long dictation in packets while the user is still speaking.
 
-Groq Whisper is a batch upload API (no streaming), so a 90s clip used to wait
-for one ~2.7s request after release. :class:`ChunkedTranscriber` watches the
-growing parec WAV, cuts at natural pauses once a chunk reaches
-``min_chunk_s``, and transcribes each packet in the background. After release
-only the short tail is uploaded, so wait time stays near the short-clip floor.
+Groq Whisper is a batch upload API (no streaming). :class:`ChunkedTranscriber`
+watches the growing parec WAV, scores it with :mod:`vaani.vad` as it grows,
+and cuts packets at natural pauses so each packet is transcribed while the
+user keeps talking. After release only the short tail is uploaded.
 
-Clips shorter than ``min_chunk_s`` never cut and fall through to the normal
-single-request path unchanged (``finish`` returns None). Any chunk failure
-also returns None so the caller transcribes the whole file as before.
+Cut rules (frames are 32 ms):
+
+* a pause of ``PAUSE_S`` once a packet holds ``MIN_CHUNK_S`` of audio
+  (packets stay long enough for Whisper to have context: a 2 s phrase on its
+  own came back as "At least fix that" instead of "so please fix that");
+* ``MAX_CHUNK_S`` without a pause: cut at the least speech-like frame, so a
+  packet never exceeds Whisper's 30 s window.
+
+Speculation: after a pause of ``SPECULATE_PAUSE_S`` the pending packet is
+transcribed in the background without cutting it. If the user presses stop
+without speaking again, that answer is the tail and stop pastes at once. If
+they keep talking, the answer is dropped and the packet keeps growing.
+
+Each packet is reduced to speech with :func:`vaani.vad.plan` before upload.
+A packet without speech is never uploaded: Whisper turns silence, clicks and
+breaths into text ("Undertekster av Amara.org…", "Thank you for watching").
+
+Any packet failure makes :meth:`ChunkedTranscriber.finish` return None, and
+the caller transcribes the whole recording as before.
 """
 from __future__ import annotations
 
 import logging
-import math
 import os
-import struct
 import tempfile
 import threading
 import time
 import wave
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import vad
 from .session_archive import SessionArchive
 
 LOGGER = logging.getLogger("vaani")
 
 RATE = 16000
 BYTES_PER_S = RATE * 2  # s16le mono
-FRAME_BYTES = 640  # 20ms
-MIN_CHUNK_S = 20.0
-MAX_CHUNK_S = 55.0
+FRAME_BYTES = vad.FRAME_BYTES  # 32 ms
+FRAME_S = vad.FRAME_S
+MIN_CHUNK_S = 10.0
+MAX_CHUNK_S = 28.0
 PAUSE_S = 0.45
-MIN_TAIL_S = 0.4
+SPECULATE_PAUSE_S = 1.0
+MIN_PACKET_SPEECH_S = 0.3  # a pause only ends (or speculates) a packet with this much speech
+MIN_TAIL_S = 0.25
 POLL_S = 0.25
-# Pause detection: frame RMS below max(floor, factor * quiet-percentile).
-SILENCE_FLOOR = 0.006
-SILENCE_FACTOR = 1.8
+WORKERS = 2  # a slow request must not hold up the next packet
+# Below this a frame counts as pause (Silero's usual "negative" threshold).
+PAUSE_PROB = 0.35
+# Files with this prefix already hold only speech; upload skips a second VAD pass.
+SPEECH_PREFIX = "speech-"
+NO_SPEECH_TEXT = "<no speech>"
 
 
 def chunked_stt_enabled() -> bool:
     return os.environ.get("VAANI_CHUNKED_STT", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _frame_rms(pcm: bytes) -> list[float]:
-    frames = len(pcm) // FRAME_BYTES
-    if frames <= 0:
-        return []
+def speculate_pause_s() -> float:
+    """``VAANI_STT_SPECULATE_S``: pause before speculating (0 disables)."""
     try:
-        import numpy as np  # linux extra; ~50x faster than the loop below
-    except ImportError:
-        np = None
-    if np is not None:
-        arr = np.frombuffer(pcm[: frames * FRAME_BYTES], dtype="<i2").astype(np.float32)
-        arr = arr.reshape(frames, FRAME_BYTES // 2)
-        return (np.sqrt((arr * arr).mean(axis=1)) / 32768.0).tolist()
-    out: list[float] = []
-    for i in range(0, len(pcm) - FRAME_BYTES + 1, FRAME_BYTES):
-        vals = struct.unpack("<%dh" % (FRAME_BYTES // 2), pcm[i : i + FRAME_BYTES])
-        out.append(math.sqrt(sum(v * v for v in vals) / len(vals)) / 32768.0)
-    return out
+        return max(0.0, float(os.environ.get("VAANI_STT_SPECULATE_S", SPECULATE_PAUSE_S)))
+    except ValueError:
+        return SPECULATE_PAUSE_S
 
 
 def _data_offset(path: Path) -> int:
@@ -75,57 +85,8 @@ def _data_offset(path: Path) -> int:
     return idx + 8 if idx >= 12 else 44
 
 
-SPEECH_MIN_S = 0.2  # this much audio above the threshold counts as speech
-# Same floor the whole-clip silence gate uses (audio.SILENCE_PEAK_RMS); speech
-# that passes that gate passes this. Relative part is capped so steady,
-# pause-free speech is never mistaken for noise.
-SPEECH_FLOOR = 0.012
-
-
-def has_speech(pcm: bytes) -> bool:
-    """Conservative: False only when the audio is clearly just silence/noise."""
-    rms = _frame_rms(pcm)
-    if not rms:
-        return False
-    quiet = sorted(rms)[max(0, len(rms) // 10)]
-    threshold = max(SPEECH_FLOOR, min(quiet * 3.0, 0.03))
-    loud = sum(1 for r in rms if r > threshold)
-    return loud * 0.02 >= SPEECH_MIN_S
-
-
-def find_cut(pcm: bytes, *, min_bytes: int, max_bytes: int, pause_s: float = PAUSE_S) -> int | None:
-    """Byte offset (frame-aligned) of a pause to cut at, or None to keep going.
-
-    Looks for ``pause_s`` of quiet after ``min_bytes``; past ``max_bytes`` with
-    no pause, cuts at the quietest frame of the last 5s so chunks stay bounded.
-    """
-    if len(pcm) < min_bytes:
-        return None
-    rms = _frame_rms(pcm)
-    if not rms:
-        return None
-    quiet = sorted(rms)[max(0, len(rms) // 10)]
-    threshold = max(SILENCE_FLOOR, quiet * SILENCE_FACTOR)
-    need = max(1, int(pause_s * 1000 / 20))
-    start = min_bytes // FRAME_BYTES
-    run = 0
-    for i in range(start, len(rms)):
-        if rms[i] < threshold:
-            run += 1
-            if run >= need:
-                mid = i - run // 2
-                return mid * FRAME_BYTES
-        else:
-            run = 0
-    if len(pcm) >= max_bytes:
-        lo = max(start, len(rms) - 250)
-        best = min(range(lo, len(rms)), key=lambda k: rms[k])
-        return best * FRAME_BYTES
-    return None
-
-
-def write_wav(pcm: bytes, directory: Path) -> Path:
-    fd, name = tempfile.mkstemp(prefix="chunk-", suffix=".wav", dir=directory)
+def write_wav(pcm: bytes, directory: Path, *, prefix: str = "chunk-") -> Path:
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix=".wav", dir=directory)
     os.close(fd)
     path = Path(name)
     os.chmod(path, 0o600)
@@ -137,6 +98,57 @@ def write_wav(pcm: bytes, directory: Path) -> Path:
     return path
 
 
+def find_cut(
+    probs: list[float],
+    start: int,
+    *,
+    min_frames: int,
+    max_frames: int,
+    pause_frames: int,
+) -> int | None:
+    """Frame index to cut the packet that starts at ``start``, or None."""
+    total = len(probs)
+    pending = total - start
+    if pending <= 0:
+        return None
+    if pending >= min_frames:
+        min_spoken = MIN_PACKET_SPEECH_S / FRAME_S
+        spoken = sum(1 for p in probs[start : start + min_frames] if p >= vad.SPEECH_THRESHOLD)
+        run = 0
+        for i in range(start + min_frames, total):
+            if probs[i] >= vad.SPEECH_THRESHOLD:
+                spoken += 1
+            if probs[i] < PAUSE_PROB:
+                run += 1
+                # A pause only ends a packet that holds speech; silence keeps
+                # accumulating (and is trimmed) instead of becoming a packet.
+                if run >= pause_frames and spoken >= min_spoken:
+                    return i + 1 - run // 2
+            else:
+                run = 0
+    if pending >= max_frames:
+        lo = max(start + min(min_frames, pending - 1), total - int(5.0 / FRAME_S))
+        return min(range(lo, total), key=lambda k: (probs[k], -k))
+    return None
+
+
+def trailing_pause(probs: list[float], start: int = 0) -> int:
+    """Frames of pause at the end of ``probs`` (not before ``start``)."""
+    run = 0
+    for i in range(len(probs) - 1, start - 1, -1):
+        if probs[i] >= PAUSE_PROB:
+            break
+        run += 1
+    return run
+
+
+@dataclass
+class _Speculation:
+    start: int  # packet start frame (the pending packet when submitted)
+    end: int  # frame where its speech ended
+    future: Future
+
+
 class ChunkedTranscriber:
     def __init__(
         self,
@@ -145,43 +157,91 @@ class ChunkedTranscriber:
         *,
         min_chunk_s: float = MIN_CHUNK_S,
         max_chunk_s: float = MAX_CHUNK_S,
+        pause_s: float = PAUSE_S,
+        speculate_s: float | None = None,
         poll_s: float = POLL_S,
+        workers: int = WORKERS,
         logger: logging.Logger = LOGGER,
         archive: SessionArchive | None = None,
+        stream_factory: Callable[[], object | None] = vad.new_stream,
     ):
         self.path = Path(wav_path)
         self._transcribe = transcribe
-        self.min_bytes = int(min_chunk_s * BYTES_PER_S) // FRAME_BYTES * FRAME_BYTES
-        self.max_bytes = int(max_chunk_s * BYTES_PER_S) // FRAME_BYTES * FRAME_BYTES
+        self.min_frames = max(1, int(round(min_chunk_s / FRAME_S)))
+        self.max_frames = max(self.min_frames, int(round(max_chunk_s / FRAME_S)))
+        self.pause_frames = max(1, int(round(pause_s / FRAME_S)))
+        spec_s = speculate_pause_s() if speculate_s is None else speculate_s
+        self.spec_frames = int(round(spec_s / FRAME_S)) if spec_s > 0 else 0
+        self.trail_frames = int(round(vad.TRAIL_PAD_S / FRAME_S))
         self.poll_s = poll_s
         self._logger = logger
         self._archive = archive
+        stream = stream_factory()
+        # VAD off: cut on loudness, but never skip or trim (old behaviour).
+        self._prune = stream is not None
+        self._stream = stream if stream is not None else vad.EnergyStream()
+        self._reliable = bool(getattr(self._stream, "reliable", False))
+        self._offset: int | None = None
+        self._fed = 0  # PCM bytes scored so far
+        self._cut = 0  # frame index where the pending packet starts
+        self._feed_lock = threading.Lock()
         self._stop = threading.Event()
-        self._cut = 0  # PCM bytes already handed to chunks
         self._futures: list[Future] = []
-        # One worker keeps packets ordered and under Groq RPM.
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaani-stt-chunk")
+        self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="vaani-stt-chunk")
+        self._spec: _Speculation | None = None
+        # Two slots: a newer speculation must not queue behind an older one.
+        self._spec_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vaani-stt-spec")
         self._thread: threading.Thread | None = None
-        self._failed = False
 
     @property
     def chunks(self) -> int:
         return len(self._futures)
+
+    @property
+    def probs(self) -> list[float]:
+        return self._stream.probs
 
     def start(self) -> "ChunkedTranscriber":
         self._thread = threading.Thread(target=self._watch, daemon=True, name="vaani-stt-watch")
         self._thread.start()
         return self
 
-    def _read_pcm(self) -> bytes:
-        offset = _data_offset(self.path)
+    # ---- reading + scoring -------------------------------------------------
+
+    def _data_start(self) -> int:
+        if self._offset is None:
+            offset = _data_offset(self.path)
+            try:
+                if self.path.stat().st_size >= offset:
+                    self._offset = offset
+            except OSError:
+                pass
+            return offset
+        return self._offset
+
+    def _read(self, start: int, end: int | None = None) -> bytes:
+        """PCM bytes ``[start, end)`` (``end=None``: to the end of the file)."""
         try:
             with open(self.path, "rb") as fh:
-                fh.seek(offset + self._cut)
-                data = fh.read()
+                fh.seek(self._data_start() + start)
+                return fh.read() if end is None else fh.read(max(0, end - start))
         except OSError:
             return b""
-        return data[: len(data) // FRAME_BYTES * FRAME_BYTES]
+
+    def _feed(self) -> None:
+        """Score the audio written since the last call (whole frames only)."""
+        with self._feed_lock:
+            data = self._read(self._fed)
+            whole = len(data) // FRAME_BYTES * FRAME_BYTES
+            if whole:
+                self._stream.feed(data[:whole])
+                self._fed += whole
+
+    def has_speech(self) -> bool:
+        """Did the whole recording (scored so far) contain speech?"""
+        return vad.has_speech(self._stream.probs)
+
+    # ---- packets -----------------------------------------------------------
 
     def _keep_audio(self, index: int, pcm: bytes) -> None:
         # Before the upload: a failure or hang there must not lose the audio.
@@ -192,104 +252,182 @@ class ChunkedTranscriber:
         if self._archive is not None:
             self._archive.save_text(index, text)
 
-    def _submit(self, pcm: bytes) -> Future:
-        index = len(self._futures)
-
-        def job() -> str:
-            self._keep_audio(index, pcm)
-            chunk = write_wav(pcm, self.path.parent)
-            started = time.monotonic()
-            text: str | None = None
+    def _transcribe_packet(self, pcm: bytes, probs: list[float], label: str) -> str | None:
+        """Speech-only upload of one packet; None when it holds no speech."""
+        send = pcm
+        if self._prune:
+            speech = vad.plan(probs, reliable=self._reliable)
+            if speech is None:
+                self._logger.info(
+                    "event=stt_chunk_skipped packet=%s reason=no_speech seconds=%.1f",
+                    label,
+                    len(pcm) / BYTES_PER_S,
+                )
+                return None
+            send = vad.apply(pcm, speech)
+        chunk = write_wav(send, self.path.parent, prefix=SPEECH_PREFIX if self._prune else "chunk-")
+        started = time.monotonic()
+        text = ""
+        try:
+            text = (self._transcribe(chunk) or "").strip()
+        finally:
             try:
-                text = (self._transcribe(chunk) or "").strip()
-            finally:
-                try:
-                    chunk.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                self._keep_text(index, text)
-            self._logger.info(
-                "event=stt_chunk_done index=%s seconds=%.1f chars=%s elapsed=%.2f",
-                index,
-                len(pcm) / BYTES_PER_S,
-                len(text),
-                time.monotonic() - started,
-            )
-            return text
+                chunk.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._logger.info(
+            "event=stt_chunk_done packet=%s seconds=%.1f sent_s=%.1f chars=%s elapsed=%.2f",
+            label,
+            len(pcm) / BYTES_PER_S,
+            len(send) / BYTES_PER_S,
+            len(text),
+            time.monotonic() - started,
+        )
+        return text
 
-        future = self._pool.submit(job)
-        self._futures.append(future)
-        return future
+    def _job(self, index: int, pcm: bytes, probs: list[float]) -> str:
+        self._keep_audio(index, pcm)
+        text: str | None = None
+        done = False
+        try:
+            text = self._transcribe_packet(pcm, probs, str(index))
+            done = True
+            return text or ""
+        finally:
+            self._keep_text(index, NO_SPEECH_TEXT if done and text is None else text)
+
+    def _submit(self, start: int, end: int) -> None:
+        pcm = self._read(start * FRAME_BYTES, end * FRAME_BYTES)
+        probs = list(self._stream.probs[start:end])
+        index = len(self._futures)
+        self._futures.append(self._pool.submit(self._job, index, pcm, probs))
+
+    def _speculate(self) -> None:
+        """Transcribe the pending packet during a long pause (see module doc)."""
+        if not self.spec_frames:
+            return
+        probs = self._stream.probs
+        total, start = len(probs), self._cut
+        run = trailing_pause(probs, start)
+        if run < self.spec_frames:
+            return
+        end = total - run
+        if vad.speech_seconds(probs[start:end]) < MIN_PACKET_SPEECH_S:
+            return
+        spec = self._spec
+        if spec is not None and spec.start == start and spec.end == end:
+            return
+        upto = min(total, end + self.trail_frames)
+        pcm = self._read(start * FRAME_BYTES, upto * FRAME_BYTES)
+        future = self._spec_pool.submit(self._transcribe_packet, pcm, list(probs[start:upto]), "spec")
+        self._spec = _Speculation(start, end, future)
+        self._logger.info(
+            "event=stt_speculate start_s=%.1f speech_end_s=%.1f", start * FRAME_S, end * FRAME_S
+        )
+
+    def _usable_speculation(self) -> _Speculation | None:
+        spec = self._spec
+        if spec is None or spec.start != self._cut or spec.future.cancelled():
+            return None
+        if spec.future.done() and spec.future.exception() is not None:
+            return None
+        # Anything said after the speculated speech needs a fresh request.
+        if vad.speech_seconds(self._stream.probs[spec.end :]) >= vad.MIN_SPEECH_S:
+            return None
+        return spec
 
     def _watch(self) -> None:
         while not self._stop.wait(self.poll_s):
             try:
-                pcm = self._read_pcm()
-                cut = find_cut(pcm, min_bytes=self.min_bytes, max_bytes=self.max_bytes)
+                self._feed()
+                while not self._stop.is_set():
+                    cut = find_cut(
+                        self._stream.probs,
+                        self._cut,
+                        min_frames=self.min_frames,
+                        max_frames=self.max_frames,
+                        pause_frames=self.pause_frames,
+                    )
+                    if cut is None or cut <= self._cut:
+                        break
+                    self._submit(self._cut, cut)
+                    self._cut = cut
+                if not self._stop.is_set():
+                    self._speculate()
             except Exception as exc:
                 self._logger.warning("event=stt_chunk_watch_failed detail=%s", type(exc).__name__)
                 return
-            if cut is None or cut <= 0 or self._stop.is_set():
-                continue
-            self._submit(pcm[:cut])
-            self._cut += cut
 
-    def abort(self) -> None:
-        self._stop.set()
-        for future in self._futures:
-            future.cancel()
-        self._pool.shutdown(wait=False, cancel_futures=True)
-
-    def finish(self, final_path: Path | str | None = None, *, timeout: float = 60.0) -> str | None:
-        """Stop watching, transcribe the tail, return stitched text.
-
-        None → no chunk was cut (short clip) or something failed; caller should
-        transcribe the full recording normally.
-        """
+    def stop_watching(self, final_path: Path | str | None = None) -> None:
+        """Stop cutting packets and score the rest of the file."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
         if final_path is not None:
             self.path = Path(final_path)
-        if not self._futures:
-            self._pool.shutdown(wait=False)
+        try:
+            self._feed()
+        except Exception as exc:
+            self._logger.warning("event=stt_chunk_feed_failed detail=%s", type(exc).__name__)
+
+    def _shutdown(self) -> None:
+        self._pool.shutdown(wait=False)
+        self._spec_pool.shutdown(wait=False)
+
+    def abort(self) -> None:
+        self._stop.set()
+        for future in self._futures:
+            future.cancel()
+        if self._spec is not None:
+            self._spec.future.cancel()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+        self._spec_pool.shutdown(wait=False, cancel_futures=True)
+
+    def finish(self, final_path: Path | str | None = None, *, timeout: float = 60.0) -> str | None:
+        """Stop watching, transcribe the tail, return stitched text.
+
+        None → something failed, or a short clip had neither a packet nor a
+        usable speculation; the caller then transcribes the whole recording.
+        """
+        self.stop_watching(final_path)
+        spec = self._usable_speculation()
+        if not self._futures and spec is None:
+            # Short clip: the caller's whole-file path does the same VAD trim
+            # and keeps short dictations out of the chunk archive.
+            self._shutdown()
             return None
-        tail = self._read_pcm()
+        tail = self._read(self._cut * FRAME_BYTES)
+        tail_probs = list(self._stream.probs[self._cut :])
         tail_future: Future | None = None
         tail_pool: ThreadPoolExecutor | None = None
-        if len(tail) >= MIN_TAIL_S * BYTES_PER_S and not has_speech(tail):
-            # A last second of breath/room noise is where Whisper invents
-            # "Thank you for watching!" — don't transcribe it at all.
-            self._logger.info("event=stt_tail_skipped reason=no_speech seconds=%.1f", len(tail) / BYTES_PER_S)
-            tail = b""
-        if len(tail) >= MIN_TAIL_S * BYTES_PER_S:
-            # Tail runs alongside any still-pending packet, not behind it.
-            tail_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaani-stt-tail")
-            chunk = write_wav(tail, self.path.parent)
-            tail_index, tail_pcm = len(self._futures), tail
-
-            def tail_job() -> str:
-                self._keep_audio(tail_index, tail_pcm)
-                text: str | None = None
-                try:
-                    text = (self._transcribe(chunk) or "").strip()
-                    return text
-                finally:
-                    try:
-                        chunk.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self._keep_text(tail_index, text)
-
-            tail_future = tail_pool.submit(tail_job)
+        if spec is not None:
+            tail_future = spec.future
+            self._logger.info("event=stt_speculation_used ready=%s", spec.future.done())
+            if self._futures:
+                index = len(self._futures)
+                self._keep_audio(index, tail)
+                tail_future.add_done_callback(
+                    lambda f, i=index: self._keep_text(i, None if f.exception() else f.result())
+                )
+        elif len(tail) >= MIN_TAIL_S * BYTES_PER_S:
+            if self._prune and not vad.has_speech(tail_probs):
+                self._logger.info("event=stt_tail_skipped reason=no_speech seconds=%.1f", len(tail) / BYTES_PER_S)
+            else:
+                # The tail never waits behind a packet that is still uploading.
+                tail_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaani-stt-tail")
+                tail_future = tail_pool.submit(self._job, len(self._futures), tail, tail_probs)
+        futures = [*self._futures, *([tail_future] if tail_future else [])]
+        if not futures:
+            self._shutdown()
+            return None
         parts: list[str] = []
         deadline = time.monotonic() + timeout
         try:
-            for future in [*self._futures, *([tail_future] if tail_future else [])]:
+            for future in futures:
                 try:
                     text = future.result(timeout=max(0.1, deadline - time.monotonic()))
                 except Exception as exc:
-                    # Empty-transcript chunks (pure pause) are fine; others fail over.
+                    # Empty-transcript packets (pure pause) are fine; others fail over.
                     if getattr(exc, "category", "") == "malformed":
                         continue
                     self._logger.warning(
@@ -301,7 +439,7 @@ class ChunkedTranscriber:
                 if text:
                     parts.append(text)
         finally:
-            self._pool.shutdown(wait=False)
+            self._shutdown()
             if tail_pool is not None:
                 tail_pool.shutdown(wait=False)
         joined = " ".join(parts).strip()

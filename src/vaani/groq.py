@@ -106,6 +106,61 @@ _JUNK_ONLY_RE = re.compile(
     rf"(?:[\s,.!?]+(?:{_OUTRO}|english|hinglish))*[.!?…]*$",
     re.IGNORECASE,
 )
+# Subtitle credits / outros Whisper learned from foreign-language captions.
+# Pasted for real (2026-11): "Undertekster av Amara.org-gemenskapen" (9x),
+# "Takk for ating med" (2x). Matches are bounded (a credit word plus at most
+# a few words) so real speech next to the junk survives.
+_CREDIT_WORD = (
+    r"(?:undertekst(?:er|ing)?|untertitel(?:ung)?|sous-titr\w*|sottotitol\w*|"
+    r"subt[ií]tul\w*|ondertitel\w*|субтитр\w*)"
+)
+_FOREIGN_CREDIT_RE = re.compile(
+    r"(?:"
+    rf"\b{_CREDIT_WORD}(?:[\s:,]+[^\s.!?]+){{0,4}}?[\s:,]+[^\s.!?]*amara\.org[^\s.!?]*"
+    rf"|\b{_CREDIT_WORD}(?:[\s:,]+[^\s.!?]+){{0,4}}"
+    r"|[^\s.!?]*amara\.org[^\s.!?]*"
+    r"|\btakk\s+for\s+(?:at\s+du\s+s[åa]\s+p[åa]|ating\s+med|watching)\b"
+    r"|\btack\s+f[öo]r\s+att\s+du\s+tittade\b"
+    r"|\bdanke\s+f[üu]rs\s+zuschauen\b"
+    r"|\bmerci\s+d'avoir\s+regard[ée]\b"
+    r"|продолжение\s+следует|ご視聴ありがとうございました"
+    r")[.!?…]*",
+    re.IGNORECASE,
+)
+
+
+def collapse_repeats(text: str, *, min_n: int = 2, max_n: int = 8, min_repeats: int = 3) -> str:
+    """Collapse a phrase repeated back-to-back ``min_repeats``+ times to one copy.
+
+    Whisper decoding loops ("and they won't and they won't and they won't").
+    Single repeated words ("no no no") are left alone.
+    """
+    words = (text or "").split()
+    if len(words) < min_n * min_repeats:
+        return text
+    norm = [re.sub(r"[^\w']", "", w).casefold() for w in words]
+    i = 0
+    out: list[str] = []
+    while i < len(words):
+        collapsed = False
+        for n in range(max_n, min_n - 1, -1):
+            if i + n * min_repeats > len(words):
+                continue
+            unit = norm[i : i + n]
+            if not any(unit):
+                continue
+            reps = 1
+            while i + (reps + 1) * n <= len(words) and norm[i + reps * n : i + (reps + 1) * n] == unit:
+                reps += 1
+            if reps >= min_repeats:
+                out.extend(words[i : i + n])
+                i += reps * n
+                collapsed = True
+                break
+        if not collapsed:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
 
 
 def guard_transcription(text: str, prompt: str | None = None) -> str | None:
@@ -113,7 +168,9 @@ def guard_transcription(text: str, prompt: str | None = None) -> str | None:
     raw = (text or "").strip()
     if not raw:
         return None
-    if _JUNK_ONLY_RE.fullmatch(raw):
+    raw = " ".join(_FOREIGN_CREDIT_RE.sub(" ", raw).split())
+    raw = collapse_repeats(raw)
+    if not raw or _JUNK_ONLY_RE.fullmatch(raw):
         return None
     prompt_text = TRANSCRIPTION_PROMPT if prompt is None else prompt
     cleaned = raw
@@ -272,8 +329,10 @@ CODEMIX_PROMPT = (
 
 def echoes_prompt(text: str, prompt: str = CODEMIX_PROMPT) -> bool:
     """Whisper sometimes returns (part of) the prompt instead of the audio."""
-    words = [w for w in re.findall(r"[\w\u0900-\u097F]+", prompt.casefold()) if len(w) > 1]
-    got = set(re.findall(r"[\w\u0900-\u097F]+", (text or "").casefold()))
+    # Whisper writes \u0926\u0942\u0902\u0917\u093E for the prompt's \u0926\u0942\u0901\u0917\u093E: treat chandrabindu as anusvara.
+    fold = lambda s: s.casefold().replace("\u0901", "\u0902")  # noqa: E731
+    words = [w for w in re.findall(r"[\w\u0900-\u097F]+", fold(prompt)) if len(w) > 1]
+    got = set(re.findall(r"[\w\u0900-\u097F]+", fold(text or "")))
     if not words or not got:
         return False
     return sum(1 for w in words if w in got) / len(words) >= 0.5
@@ -532,7 +591,41 @@ GROQ_QUOTA_COOLDOWN_S = 3 * 60
 # fresh DNS+TCP+TLS handshake (measured 0.3-0.9s). Keep them much longer and
 # warm the connection when recording starts.
 KEEPALIVE_S = 120.0
-HTTP_LIMITS = httpx.Limits(max_keepalive_connections=4, keepalive_expiry=KEEPALIVE_S)
+HTTP_LIMITS = httpx.Limits(max_keepalive_connections=6, keepalive_expiry=KEEPALIVE_S)
+
+# Second model for slow or failed transcriptions. Groq counts requests per
+# model (2000/day each on this account), so the backup does not eat into the
+# primary's quota. large-v3 stays primary: turbo garbles Hindi romanization.
+ALT_TRANSCRIPTION_MODEL = "whisper-large-v3-turbo"
+# Ask the backup model when the primary has not answered after this long
+# (plus a little per second of audio). 2026-11-10: large-v3 p50 2.0 s, worst
+# 4.4 s on 20 s Opus packets; FLAC worst cases reached 11-15 s.
+HEDGE_AFTER_S = 2.5
+HEDGE_PER_AUDIO_S = 0.05
+_HEDGE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="vaani-groq")
+
+
+def _english_response(response: httpx.Response) -> bool:
+    try:
+        return _normalize_lang(response.json().get("language")) == "en"
+    except Exception:
+        return False
+
+
+def alt_transcription_model(primary: str) -> str | None:
+    """``VAANI_STT_ALT_MODEL``: backup model id, or ``off``."""
+    alt = os.environ.get("VAANI_STT_ALT_MODEL", ALT_TRANSCRIPTION_MODEL).strip()
+    if not alt or alt.lower() in {"0", "off", "none", "no"} or alt == primary:
+        return None
+    return alt
+
+
+def hedge_delay_s(audio_s: float) -> float:
+    try:
+        base = float(os.environ.get("VAANI_STT_HEDGE_S", HEDGE_AFTER_S))
+    except ValueError:
+        base = HEDGE_AFTER_S
+    return max(0.5, base + HEDGE_PER_AUDIO_S * max(0.0, audio_s))
 
 
 class GroqClient:
@@ -662,6 +755,93 @@ class GroqClient:
         )
         return timeout, deadline
 
+    def _post_audio(
+        self,
+        key: str,
+        payload: bytes,
+        name: str,
+        content_type: str,
+        data: dict[str, str],
+        *,
+        timeout: httpx.Timeout,
+        deadline: float,
+        cancel: Event | None,
+        audio_s: float,
+    ) -> tuple[httpx.Response, str]:
+        """POST one transcription; fall back to (or race) the backup model.
+
+        The backup starts when the primary fails (429/5xx/network) or has not
+        answered after :func:`hedge_delay_s`. The first good answer wins,
+        except that a backup answer that is not English waits for the primary
+        (turbo garbles Hindi romanization) unless the primary fails.
+        """
+        primary = str(data.get("model") or self.settings.transcription_model)
+        alternate = alt_transcription_model(primary)
+
+        def call(model: str) -> httpx.Response:
+            body = dict(data)
+            body["model"] = model
+            return self._request(
+                "POST",
+                "/audio/transcriptions",
+                key,
+                deadline=deadline,
+                cancel=cancel,
+                files={"file": (name, payload, content_type)},
+                data=body,
+                timeout=timeout,
+            )
+
+        if alternate is None:
+            return call(primary), primary
+
+        pending: dict[concurrent.futures.Future, str] = {_HEDGE_POOL.submit(call, primary): primary}
+        hedge_at = self._clock() + hedge_delay_s(audio_s)
+        alt_started = False
+        held: tuple[httpx.Response, str] | None = None  # non-English backup answer
+        failure: tuple[httpx.Response, str] | None = None
+        error: BaseException | None = None
+
+        def start_alternate(reason: str) -> None:
+            nonlocal alt_started
+            alt_started = True
+            pending[_HEDGE_POOL.submit(call, alternate)] = alternate
+            self._logger.info("event=groq_backup_model model=%s reason=%s", alternate, reason)
+
+        while pending:
+            done, _ = concurrent.futures.wait(
+                list(pending), timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in done:
+                model = pending.pop(future)
+                try:
+                    response = future.result()
+                except GroqError as exc:
+                    if exc.category == "cancelled":
+                        raise
+                    error = exc
+                    response = None
+                if response is not None and response.status_code < 400:
+                    if model == alternate and primary in pending.values() and not _english_response(response):
+                        held = (response, model)
+                        continue
+                    if model == alternate:
+                        self._logger.info("event=groq_backup_model_won model=%s", model)
+                    return response, model
+                if response is not None:
+                    failure = (response, model)
+                if model == primary and not alt_started:
+                    start_alternate("primary_failed")
+            if cancel is not None and cancel.is_set():
+                raise GroqError("cancelled", "request cancelled")
+            if not alt_started and self._clock() >= hedge_at and pending:
+                start_alternate("slow")
+        if held is not None:
+            return held
+        if failure is not None:
+            return failure
+        raise error if error is not None else GroqError("network", "request failed")
+
     def transcribe(
         self,
         audio: Path,
@@ -713,17 +893,21 @@ class GroqClient:
                 data["language"] = language
             if prompt:
                 data["prompt"] = prompt
-            with upload_path.open("rb") as fh:
-                response = self._request(
-                    "POST",
-                    "/audio/transcriptions",
-                    key,
-                    deadline=deadline,
-                    cancel=cancel,
-                    files={"file": (upload_name, fh, content_type)},
-                    data=data,
-                    timeout=timeout,
-                )
+            try:
+                audio_s = max(0.0, (Path(audio).stat().st_size - 44) / 32000.0)
+            except OSError:
+                audio_s = 0.0
+            response, model_used = self._post_audio(
+                key,
+                upload_path.read_bytes(),
+                upload_name,
+                content_type,
+                data,
+                timeout=timeout,
+                deadline=deadline,
+                cancel=cancel,
+                audio_s=audio_s,
+            )
             if response.status_code >= 400:
                 if response.status_code in (402, 429):
                     self._note_groq_quota_fail()
@@ -742,10 +926,11 @@ class GroqClient:
                 raise GroqError("malformed", "empty transcription")
             self._note_groq_success()
             self._logger.info(
-                "event=groq_transcribe_done chars=%s language=%s elapsed=%.2f",
+                "event=groq_transcribe_done chars=%s language=%s elapsed=%.2f model=%s",
                 len(text),
                 detected or language or "unknown",
                 self._clock() - started,
+                model_used,
             )
             return TranscriptResult(text, detected if isinstance(detected, str) else language)
         finally:
@@ -953,6 +1138,17 @@ class GroqClient:
         text = (res.text or "").strip()
         lang = _normalize_lang(res.language)
         reason = f"auto_{lang or 'unknown'}"
+        latin = bool(text) and not _ARABIC_SCRIPT_RE.search(text) and not has_devanagari(text)
+        if lang not in {"en", "hi"} and latin and len(text.split()) <= 2:
+            # 2026-11 archive: one- and two-word Latin outputs under a foreign
+            # label ("Kjell", "The", "The first") were noise, never speech.
+            self._logger.info("event=groq_transcribe_pick provider=groq reason=%s_short_dropped chars=0", reason)
+            return TranscriptResult("", None)
+        if lang not in {"en", "hi"} and latin and looks_like_english_prose(text) and _hinglish_density(text) < 0.12:
+            # Whisper labels accented English "Norwegian Nynorsk", "Welsh"... The
+            # old forced-Hindi retry with a Hindi prompt turned these packets
+            # into prompt echoes ("bhej doonga, phir dashboard check kar dena").
+            lang, reason = "en", f"{reason}_latin_en"
         if lang not in {"en", "hi"}:
             try:
                 hi_res = self.transcribe(

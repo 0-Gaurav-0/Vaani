@@ -16,11 +16,14 @@ dependencies = [
 [project.optional-dependencies]
 macos = ["sounddevice", "numpy", "soundfile", "pyperclip", "pynput"]
 windows = ["sounddevice", "numpy", "soundfile", "pyperclip", "pynput"]
-linux = ["python-xlib", "jeepney", "numpy", "soundfile"]
+linux = ["python-xlib", "jeepney", "numpy", "soundfile", "onnxruntime"]
 
 [project.scripts]
 vaani = "vaani.__main__:main"
 vaani-history-sync = "vaani.history_catalog:main"
+
+[tool.setuptools.package-data]
+vaani = ["models/*.onnx", "models/*.txt", "models/*LICENSE"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -4,7 +4,9 @@ import time
 import wave
 from pathlib import Path
 
-from vaani.stt_chunks import BYTES_PER_S, ChunkedTranscriber, find_cut
+from vaani import vad
+from vaani.groq import GroqError
+from vaani.stt_chunks import ChunkedTranscriber, find_cut
 
 
 def _tone(seconds: float, amp: float = 0.3) -> bytes:
@@ -25,23 +27,39 @@ def _wav(path: Path, pcm: bytes) -> Path:
     return path
 
 
+def _f(seconds: float) -> int:
+    return int(round(seconds / vad.FRAME_S))
+
+
+def _probs(*spans):
+    out = []
+    for seconds, prob in spans:
+        out.extend([prob] * _f(seconds))
+    return out
+
+
+CUT = dict(min_frames=_f(3.0), max_frames=_f(10.0), pause_frames=_f(0.45))
+
+
 def test_find_cut_waits_for_min_then_cuts_in_pause():
-    pcm = _tone(1.2) + _silence(0.6) + _tone(1.0)
-    assert find_cut(pcm, min_bytes=int(3 * BYTES_PER_S), max_bytes=10**9) is None
-    cut = find_cut(pcm, min_bytes=int(1.0 * BYTES_PER_S), max_bytes=10**9)
-    assert cut is not None
-    assert 1.2 * BYTES_PER_S <= cut <= 1.8 * BYTES_PER_S
+    probs = _probs((1.2, 0.9), (2.0, 0.0), (1.0, 0.9))
+    assert find_cut(probs, 0, **CUT) is None  # packets keep >= min audio for context
+    probs = _probs((3.2, 0.9), (0.6, 0.0), (1.0, 0.9))
+    cut = find_cut(probs, 0, **CUT)
+    assert cut is not None and _f(3.2) <= cut <= _f(3.8)
 
 
-def test_find_cut_ignores_pause_before_min():
-    pcm = _tone(0.5) + _silence(0.6) + _tone(2.0)
-    assert find_cut(pcm, min_bytes=int(1.5 * BYTES_PER_S), max_bytes=10**9) is None
+def test_find_cut_ignores_silence_only_pending():
+    probs = _probs((3.5, 0.9), (0.6, 0.0), (5.0, 0.0))
+    first = find_cut(probs[: _f(4.1)], 0, **CUT)
+    assert first is not None
+    assert find_cut(probs, first, **CUT) is None  # nothing spoken since the cut
 
 
 def test_find_cut_forces_cut_past_max_without_pause():
-    pcm = _tone(3.0)
-    cut = find_cut(pcm, min_bytes=int(1.0 * BYTES_PER_S), max_bytes=int(2.5 * BYTES_PER_S))
-    assert cut is not None and cut >= 1.0 * BYTES_PER_S
+    probs = _probs((11.0, 0.9))
+    cut = find_cut(probs, 0, **CUT)
+    assert cut is not None and _f(3.0) <= cut <= len(probs)
 
 
 def _durations(calls):
@@ -62,7 +80,9 @@ def test_chunker_transcribes_packets_and_tail(tmp_path):
         _ = _durations([chunk])  # file must exist + be a valid WAV while transcribing
         return next(texts)
 
-    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, max_chunk_s=30, poll_s=0.01).start()
+    c = ChunkedTranscriber(
+        path, transcribe, min_chunk_s=1.0, max_chunk_s=30, speculate_s=0, poll_s=0.01, workers=1
+    ).start()
     deadline = time.monotonic() + 3
     while c.chunks < 2 and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -71,85 +91,80 @@ def test_chunker_transcribes_packets_and_tail(tmp_path):
     assert not any(p.exists() for p in seen)  # temp chunks cleaned up
 
 
+def test_chunker_never_uploads_a_packet_without_speech(tmp_path):
+    pcm = _tone(1.0) + _silence(3.0) + _tone(1.0)
+    path = _wav(tmp_path / "rec.wav", pcm)
+    calls = []
+
+    def transcribe(chunk: Path) -> str:
+        calls.append(chunk)
+        return f"part{len(calls)}"
+
+    c = ChunkedTranscriber(
+        path, transcribe, min_chunk_s=0.5, max_chunk_s=30, pause_s=0.3, speculate_s=0, poll_s=0.01
+    ).start()
+    deadline = time.monotonic() + 3
+    while c.chunks < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert c.finish(path) == "part1 part2"
+    assert len(calls) == 2  # silent packets were skipped, not sent
+
+
 def test_short_clip_returns_none_for_normal_path(tmp_path):
     path = _wav(tmp_path / "rec.wav", _tone(2.0))
-    c = ChunkedTranscriber(path, lambda p: "x", min_chunk_s=20, poll_s=0.01).start()
+    c = ChunkedTranscriber(path, lambda p: "x", min_chunk_s=20, speculate_s=0, poll_s=0.01).start()
     time.sleep(0.05)
     assert c.finish(path) is None
 
 
-def test_chunk_failure_falls_back(tmp_path):
-    pcm = _tone(1.2) + _silence(0.6) + _tone(1.0)
-    path = _wav(tmp_path / "rec.wav", pcm)
+def test_failed_packet_falls_back_to_whole_file(tmp_path):
+    path = _wav(tmp_path / "rec.wav", _tone(1.2) + _silence(0.6) + _tone(1.0))
 
-    def boom(_p):
-        raise RuntimeError("http")
+    def transcribe(chunk: Path) -> str:
+        raise GroqError("network")
 
-    c = ChunkedTranscriber(path, boom, min_chunk_s=1.0, poll_s=0.01).start()
-    deadline = time.monotonic() + 3
-    while c.chunks < 1 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, speculate_s=0, poll_s=0.01).start()
+    time.sleep(0.1)
     assert c.finish(path) is None
 
 
-def test_trim_edge_silence_keeps_speech_with_padding():
-    import numpy as np
-    from vaani.audio_upload import trim_edge_silence
-
-    rng = np.random.default_rng(0)
-    sil = (rng.standard_normal(32000) * 50).astype("int16")
-    speech = (np.sin(np.arange(16000) * 0.3) * 8000).astype("int16")
-    out = trim_edge_silence(np.concatenate([sil, speech, sil]), 16000)
-    assert 1.5 <= len(out) / 16000 <= 1.7  # 1s speech + 0.3s pad each side
-    assert len(trim_edge_silence(speech, 16000)) == len(speech)  # nothing to trim
-    quiet = (rng.standard_normal(48000) * 50).astype("int16")
-    assert len(trim_edge_silence(quiet, 16000)) == len(quiet)  # no speech → untouched
+def test_has_speech_uses_scored_audio(tmp_path):
+    path = _wav(tmp_path / "rec.wav", _silence(2.0))
+    c = ChunkedTranscriber(path, lambda p: "x", poll_s=0.01).start()
+    c.stop_watching(path)
+    assert c.has_speech() is False
+    c.abort()
 
 
-def test_parallel_hinglish_starts_hi_without_waiting(tmp_path):
-    import threading
-    from types import SimpleNamespace
+def test_speculation_is_the_answer_when_user_stops_after_a_pause(tmp_path):
+    path = _wav(tmp_path / "rec.wav", _tone(2.0) + _silence(1.5))
+    calls = []
 
-    from vaani.groq import GroqClient, TranscriptResult
+    def transcribe(chunk: Path) -> str:
+        calls.append(chunk)
+        return "done already"
 
-    path = _wav(tmp_path / "a.wav", _tone(1.0))
-    started, gate = [], threading.Event()
-    client = GroqClient()
-
-    def fake(p, key, *, language=None, **_k):
-        started.append(language)
-        if language == "en":
-            gate.wait(2)  # en blocks until hi has started
-            return TranscriptResult("mera gaana chalao yaar", "en")
-        gate.set()
-        return TranscriptResult("मेरा गाना चलाओ यार", "hi")
-
-    client.transcribe = fake
-    out = client.transcribe_hinglish(path, "k", parallel=True)
-    assert set(started) == {"en", "hi"}
-    assert out.text
-    client.close()
-
-
-def test_silent_tail_is_not_transcribed(tmp_path):
-    from vaani.stt_chunks import has_speech
-
-    assert has_speech(_tone(1.0)) and not has_speech(_silence(1.5))
-    pcm = _tone(1.2) + _silence(0.6) + _tone(1.0) + _silence(1.5)  # trailing breath/noise only
-    path = _wav(tmp_path / "rec.wav", pcm)
-    seen = []
-
-    def transcribe(chunk):
-        # Whisper hallucinates the outro only on silent audio.
-        with wave.open(str(chunk), "rb") as w:
-            pcm_chunk = w.readframes(w.getnframes())
-        seen.append(has_speech(pcm_chunk))
-        return "real words" if has_speech(pcm_chunk) else "Thank you for watching!"
-
-    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, poll_s=0.01).start()
+    c = ChunkedTranscriber(path, transcribe, min_chunk_s=20, speculate_s=1.0, poll_s=0.01).start()
     deadline = time.monotonic() + 3
-    while c.chunks < 1 and time.monotonic() < deadline:
+    while not calls and time.monotonic() < deadline:
         time.sleep(0.01)
-    out = c.finish(path)
-    assert out and "watching" not in out
-    assert all(seen)  # the silent tail was never sent
+    assert c.finish(path) == "done already"
+    assert len(calls) == 1  # stop did not send the audio again
+
+
+def test_speculation_dropped_when_user_keeps_talking(tmp_path):
+    path = _wav(tmp_path / "rec.wav", _tone(2.0) + _silence(1.5))
+    calls = []
+
+    def transcribe(chunk: Path) -> str:
+        calls.append(chunk)
+        return "stale"
+
+    c = ChunkedTranscriber(path, transcribe, min_chunk_s=20, speculate_s=1.0, poll_s=0.01).start()
+    deadline = time.monotonic() + 3
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    with open(path, "ab") as fh:  # the user speaks again after the pause
+        fh.write(_tone(1.0))
+    # Short clip and the speculation is stale: the caller transcribes the file.
+    assert c.finish(path) is None

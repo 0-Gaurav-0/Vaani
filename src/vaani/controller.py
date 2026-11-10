@@ -55,6 +55,7 @@ from .delivery import DeliveryStatus
 from .memory import append_turn, load_context
 from .session_archive import SessionArchive, preserve_recording
 from .stt_chunks import ChunkedTranscriber, chunked_stt_enabled
+from . import vad
 
 JEV_UNAVAILABLE = "Jev is unavailable right now (OpenRouter). Try again in a bit."
 
@@ -189,6 +190,8 @@ class Controller:
             self.confirm_seconds = 2.5
         self._confirm_active = False
         self._confirm_choice: str | None = None
+        # Load the speech model now, not on the first dictation.
+        threading.Thread(target=vad.preload, daemon=True, name="vaani-vad-preload").start()
 
     def _emit(self, name: str, category: str | None = None) -> None:
         with self._lock: self.events.append(ControllerEvent(name, self.state, category))
@@ -655,6 +658,20 @@ class Controller:
         self.logger.info("event=recording_cap_reached seconds=%.0f", self.max_duration)
         self.stop()
 
+    def _recording_has_speech(self, chunker: ChunkedTranscriber | None, path: Path) -> bool:
+        """Muted-mic check, then VAD (scores the chunker already holds when
+        there is one, so a long recording is not scored twice after stop)."""
+        if is_silent_wav(path):
+            return False
+        try:
+            if chunker is not None:
+                chunker.stop_watching(path)
+                return chunker.has_speech()
+            return vad.wav_has_speech(path)
+        except Exception as exc:
+            self.logger.warning("event=vad_check_failed detail=%s", type(exc).__name__)
+            return True
+
     def _process(self, token: int, audio: Any) -> None:
         try:
             key = self.key_provider()
@@ -670,7 +687,7 @@ class Controller:
                 size,
             )
             chunker, self._chunker = self._chunker, None
-            if is_silent_wav(Path(audio.path)):
+            if not self._recording_has_speech(chunker, Path(audio.path)):
                 if chunker is not None:
                     chunker.abort()
                 self.logger.info("event=transcription_rejected reason=silence")

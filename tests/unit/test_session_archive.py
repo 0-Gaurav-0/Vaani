@@ -65,7 +65,10 @@ def test_audio_is_on_disk_before_upload_starts(tmp_path):
         return "x"
 
     _run(tmp_path, transcribe)
-    assert seen[0] == ["chunk-000.flac"]
+    # Packets upload in parallel; each one archives before its own upload, so
+    # the k-th upload always finds at least k archived packets.
+    assert seen and all(len(names) >= k for k, names in enumerate(seen, start=1))
+    assert "chunk-000.flac" in seen[-1]
 
 
 def test_crashed_recording_is_recovered_as_flac_not_swept(tmp_path):
