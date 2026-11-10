@@ -116,6 +116,12 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `VAANI_COMPUTER_USE=1` | Enable experimental Linux computer use with `NVIDIA_API_KEY` |
 | `VAANI_CONFIRM_S` | Action preview time; default 2.5 seconds |
 | `VAANI_CHUNKED_STT=0` | Disable chunked dictation transcription |
+| `VAANI_VAD` | Speech detection: `silero` (default), `energy`, or `off` |
+| `VAANI_UPLOAD_FORMAT=flac` | Send lossless FLAC instead of Opus |
+| `VAANI_STT_ALT_MODEL` | Backup Groq model; default `whisper-large-v3-turbo`, `off` disables |
+| `VAANI_STT_HEDGE_S` | Seconds before a slow request also asks the backup model; default 2.5 |
+| `VAANI_STT_SPECULATE_S` | Pause before the pending audio is transcribed early; default 1.0, `0` disables |
+| `VAANI_ESC_DOUBLE_S` | Esc double-press window; default 0.6 seconds, `0` restores single-press cancel |
 
 Meeting mode uses the model configured in
 [`meeting/gemini.py`](src/vaani/meeting/gemini.py), separately from
@@ -152,7 +158,7 @@ Other keyboards and OS adapters can have different controls.
 | Fn, then one middle-button click | Start hands-free dictation |
 | Fn, then two middle-button clicks | Start hands-free assistant recording |
 | Fn plus middle-button click while hands-free | Stop and process |
-| Esc or pill cancel | Cancel dictation or its processing |
+| Esc twice (within 0.6 seconds) or pill cancel | Cancel dictation or its processing |
 | Pill stop | Stop dictation and process it |
 | TrackPoint middle button plus R | Start a meeting |
 | TrackPoint middle button plus R twice | Stop a meeting and process it |
@@ -167,9 +173,21 @@ Releasing the TrackPoint button does not stop a meeting.
 ## Dictation and assistant behavior
 
 Groq dictation preserves the words and applies light local cleanup. It does
-not use the older smart paraphrase flow. Longer dictations can transcribe
-chunks while capture continues. A failed chunk path falls back to the full
-recording. At ten minutes, Vaani stops capture and processes the recording.
+not use the older smart paraphrase flow. Longer dictations transcribe
+packets of at least ten seconds while capture continues. A failed packet
+falls back to the full recording. At ten minutes, Vaani stops capture and
+processes the recording.
+
+Speech detection (Silero VAD, bundled in `src/vaani/models/`) decides what is
+sent. Packets without speech are not uploaded, because Whisper invents text
+for silence. Long pauses inside a packet are shortened, and soft word endings
+are kept. Uploads use Opus. A pause of one second starts an early
+transcription of the pending audio; if you stop without speaking again, that
+result is pasted at once. A slow or rate-limited `whisper-large-v3` request
+also asks `whisper-large-v3-turbo`, which has its own Groq quota.
+
+A single Esc press does not cancel: Esc is read globally, and a press meant
+for another app used to delete the dictation. Press Esc twice to cancel.
 
 Gemini dictation is optional. It returns the provider transcript directly,
 without the Groq answer-prefix or cleanup flow. Assistant mode can route that

@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-11-10 dictation speed and accuracy
+
+Root causes came from the 48-hour chunk archive, logs, and history.
+
+### Fixed
+
+- Lost last words. The silence trim used three times the clip's noise
+  floor; on this microphone that cut soft trailing speech. Speech detection
+  now uses Silero VAD and keeps soft word endings.
+- Invented words during pauses. Packets with no speech were sent to Whisper,
+  which returned text such as "Undertekster av Amara.org-gemenskapen",
+  "Takk for ating med", or the Hindi prompt ("bhej doonga, phir dashboard
+  check kar dena"). These packets are no longer sent. English that Whisper
+  labels as another language is kept without the Hindi retry. Known
+  subtitle credits and repetition loops are removed.
+- Slow transcription. Upload size dominated latency on this connection.
+  Uploads use Opus instead of FLAC and drop long pauses. Packets are cut
+  from 10 seconds instead of 20. A pause starts an early transcription, and
+  a slow or rate-limited request also asks the backup model.
+- Accidental cancel. Esc must be pressed twice within 0.6 seconds.
+- Pill buttons that did not respond. The pill could sit over the GNOME top
+  bar, where GNOME Shell receives the clicks. The pill now stays inside the
+  work area. A press on a button needs more movement to become a drag.
+- Meeting transcripts with Hindi speech. Gemini word offsets are UTF-8 byte
+  offsets; the code read them as character offsets, which moved text to
+  the wrong speaker and dropped turns. Existing transcripts were rebuilt
+  from the saved responses; the old files are kept as
+  `transcript.pre-2026-11-10.md`.
+- Meeting retries after a Gemini 429 now wake when the server allows,
+  instead of after up to 30 minutes. The audio sweep keeps the saved
+  Gemini responses.
+
 ## 2026-10-26 repository update
 
 This update publishes the local changes made after the October 8 snapshot.
