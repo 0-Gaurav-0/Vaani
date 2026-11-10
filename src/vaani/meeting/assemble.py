@@ -7,11 +7,10 @@ from its own cut onward, so the overlap is not duplicated.
 """
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from .gemini import Word, parse_words
+from .gemini import Word, norm_word, parse_words
 
 MATCH_S = 1.0
 
@@ -24,7 +23,8 @@ class Turn:
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\W+", "", text.casefold())
+    """Overlap-matching key: keeps vowel signs, so का and की never vote together."""
+    return norm_word(text)
 
 
 def link_speakers(prev: list[tuple[float, str, int]], cur: list[tuple[float, str, str]]) -> dict[str, int]:
@@ -92,7 +92,9 @@ def _turns(kept: list[tuple[float, Word]], blocks: list[str], mapping: dict[str,
         if not group:
             return
         first, last = group[0][1], group[-1][1]
-        if first.block == last.block and last.ei > first.si:
+        # si/ei are str offsets (parse_words maps Gemini's UTF-8 byte offsets);
+        # -1 marks an unmappable offset, so fall back to the words themselves.
+        if first.block == last.block and 0 <= first.si < last.ei:
             text = blocks[first.block][first.si : last.ei]
         else:
             text = " ".join(w.text for _, w in group)

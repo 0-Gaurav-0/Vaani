@@ -3,8 +3,9 @@
 Runs as its own niced process (spawned via ``systemd-run --user`` so Vaani
 restarts don't kill it); the main dictation process imports none of this.
 Each job advances one saved state at a time and resumes after a crash. A
-free-tier 429 pauses the job (``retry_after``); Vaani re-spawns the worker
-later. Audio is never deleted on failure.
+free-tier 429 pauses the job (``retry_after``): a short pause (the usual
+"retry in 60 s") is slept through here; a longer one ends the run and Vaani
+re-spawns the worker when it is due. Audio is never deleted on failure.
 """
 from __future__ import annotations
 
@@ -12,21 +13,34 @@ import fcntl
 import json
 import logging
 import os
-import shutil
+import random
 import sys
 import time
 from pathlib import Path
 
 from .assemble import assemble, to_markdown
 from .gemini import GeminiTranscriber, QuotaError
-from .job import FAILED, PREPARED, RECORDED, RECORDING, TRANSCRIBED, WRITTEN, MeetingJob, find_jobs
+from .job import FAILED, PREPARED, RECORDED, TERMINAL, TRANSCRIBED, WRITTEN, MeetingJob, find_jobs, next_retry_at
 from .prepare import prepare
 from .util import default_root, gemini_key, notify
 
 LOGGER = logging.getLogger("vaani")
 
 AUDIO_RETENTION_S = 30 * 24 * 3600
+AUDIO_SUFFIXES = (".flac", ".raw", ".wav")
 MAX_ATTEMPTS = 8
+# Quota pauses: the server's retry-after for the first, then doubling while
+# 429s keep coming without progress (a daily cap must not mean a retry a minute).
+QUOTA_BACKOFF_BASE_S = 60.0
+QUOTA_BACKOFF_MAX_S = 3600.0
+# Sleep through pauses up to INLINE_WAIT_S (at most INLINE_WAIT_TOTAL_S per run)
+# instead of exiting; the daemon's retry timer covers longer ones.
+INLINE_WAIT_S = 300.0
+INLINE_WAIT_TOTAL_S = 15 * 60.0
+# Wake 1-5 s after retry_after. Must stay below control.RETRY_GRACE_S so this
+# sleeping worker, not one the daemon spawns at the same moment, takes the job.
+JITTER_S = (1.0, 5.0)
+MAX_ROUNDS = 40
 
 
 def run_job(job: MeetingJob, transcriber: GeminiTranscriber | None) -> None:
@@ -45,6 +59,9 @@ def run_job(job: MeetingJob, transcriber: GeminiTranscriber | None) -> None:
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, out)
+            if job.quota_streak:  # progress: the next 429 starts a fresh backoff
+                job.quota_streak = 0
+                job.save()
         job.advance(TRANSCRIBED)
     if job.state == TRANSCRIBED:
         bodies = [
@@ -61,19 +78,50 @@ def run_job(job: MeetingJob, transcriber: GeminiTranscriber | None) -> None:
 
 
 def sweep_old_audio(root: Path, now: float | None = None) -> None:
-    now = now or time.time()
+    """Delete the audio of meetings written more than AUDIO_RETENTION_S ago.
+
+    Only audio goes (``audio/*``, ``parts/*.flac``). ``parts/*.json`` (the
+    Gemini responses), ``job.json`` and ``transcript.md`` stay, so a transcript
+    can always be rebuilt offline without spending quota.
+    """
+    now = time.time() if now is None else now
     for job in find_jobs(root):
-        if job.state == WRITTEN and job.stopped and now - job.stopped > AUDIO_RETENTION_S:
-            for sub in ("audio", "parts"):
-                shutil.rmtree(job.dir / sub, ignore_errors=True)
+        if job.state != WRITTEN or not job.stopped or now - job.stopped <= AUDIO_RETENTION_S:
+            continue
+        for sub in ("audio", "parts"):
+            folder = job.dir / sub
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if path.suffix.lower() in AUDIO_SUFFIXES and path.is_file():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+        try:
+            (job.dir / "audio").rmdir()  # only succeeds once empty
+        except OSError:
+            pass
 
 
-def process_all(root: Path, transcriber: GeminiTranscriber | None) -> int:
-    """Run every due job. Returns the number still pending."""
-    pending = 0
+def quota_wait(retry_s: float, streak: int) -> float:
+    """Seconds to pause after the ``streak``-th quota 429 in a row."""
+    backoff = QUOTA_BACKOFF_BASE_S * 2 ** max(0, streak - 1)
+    return max(retry_s, min(QUOTA_BACKOFF_MAX_S, backoff))
+
+
+def _pending(root: Path) -> int:
+    return sum(1 for job in find_jobs(root) if job.state not in TERMINAL)
+
+
+def process_all(root: Path, transcriber: GeminiTranscriber | None, *, clock=time.time) -> int:
+    """Run every due job. Returns the number still pending.
+
+    Stops at the first quota pause: the limit is per account, so the next job
+    would only upload its audio to get the same 429.
+    """
     for job in find_jobs(root):
-        if not job.due():
-            pending += 0 if job.state in (WRITTEN, FAILED, RECORDING) else 1
+        if not job.due(clock()):
             continue
         lock = open(job.dir / ".lock", "w")
         try:
@@ -85,21 +133,67 @@ def process_all(root: Path, transcriber: GeminiTranscriber | None) -> int:
             job = MeetingJob.load(job.dir)  # re-read under the lock
             run_job(job, transcriber)
         except QuotaError as exc:
-            job.fail(str(exc), retry_after=time.time() + exc.retry_s)
-            LOGGER.warning("event=meeting_paused dir=%s retry_s=%.0f", job.dir.name, exc.retry_s)
-            pending += 1
+            job.quota_streak += 1
+            wait = quota_wait(exc.retry_s, job.quota_streak)
+            job.fail(str(exc)[:500], retry_after=clock() + wait, attempt=False)
+            LOGGER.warning(
+                "event=meeting_paused dir=%s retry_s=%.0f server_retry_s=%.0f streak=%s",
+                job.dir.name,
+                wait,
+                exc.retry_s,
+                job.quota_streak,
+            )
+            break
         except Exception as exc:
             backoff = min(6 * 3600, 300 * 2 ** job.attempts)
-            job.fail(f"{type(exc).__name__}: {exc}"[:500], retry_after=time.time() + backoff)
+            job.quota_streak = 0
+            job.fail(f"{type(exc).__name__}: {exc}"[:500], retry_after=clock() + backoff)
             LOGGER.exception("event=meeting_job_failed dir=%s attempts=%s", job.dir.name, job.attempts)
             if job.attempts >= MAX_ATTEMPTS:
                 job.advance(FAILED, error=job.error)
                 notify("Meeting processing failed", f"Audio kept in {job.dir}")
-            else:
-                pending += 1
         finally:
             lock.close()
-    return pending
+    return _pending(root)
+
+
+def drain(
+    root: Path,
+    transcriber: GeminiTranscriber | None,
+    *,
+    clock=time.time,
+    sleep=time.sleep,
+    jitter=None,
+    max_rounds: int = MAX_ROUNDS,
+) -> int:
+    """Process jobs until none is due; sleep through short quota pauses.
+
+    Re-scans after every pass, so a meeting stopped while we worked is picked
+    up too. A job is retried in this run only after it changed (state or
+    retry_after); one held by another worker stays skipped. Returns the number
+    of jobs still pending.
+    """
+    jitter = jitter or (lambda: random.uniform(*JITTER_S))
+    seen: set[tuple[str, str, float]] = set()
+    waited = 0.0
+    for _ in range(max_rounds):
+        now = clock()
+        jobs = find_jobs(root)
+        due = {(str(j.dir), j.state, j.retry_after) for j in jobs if j.due(now)}
+        if due - seen:
+            seen |= due
+            process_all(root, transcriber, clock=clock)
+            continue
+        wake = next_retry_at(jobs, now, quota_only=True)
+        if wake is None or wake - now > INLINE_WAIT_S:
+            break
+        wait = wake - now + jitter()
+        if waited + wait > INLINE_WAIT_TOTAL_S:
+            break
+        LOGGER.info("event=meeting_worker_wait wait_s=%.0f", wait)
+        sleep(wait)
+        waited += wait
+    return _pending(root)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -123,17 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     key = gemini_key()
     transcriber = GeminiTranscriber(key) if key else None
     sweep_old_audio(root)
-    # Re-scan: a meeting stopped while we worked is picked up without waiting
-    # for the 30 min retry loop.
-    seen: set[tuple[str, str]] = set()
-    pending = 0
-    for _ in range(20):
-        snapshot = {(str(j.dir), j.state) for j in find_jobs(root) if j.due()}
-        if not snapshot or snapshot <= seen:
-            break
-        seen |= snapshot
-        pending = process_all(root, transcriber)
-    return 1 if pending else 0
+    return 1 if drain(root, transcriber) else 0
 
 
 if __name__ == "__main__":
