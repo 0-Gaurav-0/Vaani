@@ -646,3 +646,37 @@ def test_resolve_latch_keycode_env_and_xf86(monkeypatch):
     monkeypatch.delenv("VAANI_LATCH_KEYCODE")
     monkeypatch.setenv("VAANI_LATCH_KEYSYM", "off")
     assert resolve_latch_keycode(dpy) is None
+
+
+def test_escape_gate_needs_double_press():
+    from vaani.hotkeys import EscapeGate
+
+    now = [100.0]
+    gate = EscapeGate(window_s=0.6, clock=lambda: now[0])
+    assert gate.press() is False  # single Esc (another app's) does nothing
+    now[0] += 0.3
+    assert gate.press() is True  # quick second press cancels
+    now[0] += 0.1
+    assert gate.press() is False  # the pair was consumed
+    now[0] += 1.0
+    assert gate.press() is False  # too slow: re-arms instead
+    assert EscapeGate(window_s=0).press() is True  # VAANI_ESC_DOUBLE_S=0
+
+
+def test_single_escape_does_not_cancel_dictation(monkeypatch):
+    from vaani.hotkeys import MiddleButtonHotkeyManager
+
+    now = [10.0]
+    cancels = []
+    manager = MiddleButtonHotkeyManager(
+        lambda _mode: True, on_cancel=lambda: cancels.append(1), clock=lambda: now[0]
+    )
+    monkeypatch.setattr(manager, "_trackpoint_middle_state", lambda: False)
+    manager.on_escape_press()
+    assert cancels == []
+    now[0] += 2.0
+    manager.on_escape_press()
+    assert cancels == []
+    now[0] += 0.2
+    manager.on_escape_press()
+    assert cancels == [1]

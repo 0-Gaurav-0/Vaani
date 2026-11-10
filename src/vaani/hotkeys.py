@@ -13,6 +13,46 @@ SMART = "smart"
 LITERAL = "literal"
 ASSISTANT = "assistant"
 
+# Esc is read globally, so a single Esc meant for another app (stopping an
+# agent, dismissing a screenshot tool) used to cancel the dictation and delete
+# its audio. Cancel now needs two presses within this window.
+ESC_DOUBLE_S = 0.6
+
+
+def esc_double_window_s() -> float:
+    import os
+
+    try:
+        return max(0.0, float(os.environ.get("VAANI_ESC_DOUBLE_S", ESC_DOUBLE_S)))
+    except ValueError:
+        return ESC_DOUBLE_S
+
+
+class EscapeGate:
+    """Turn Esc presses into a cancel only on a quick double press.
+
+    ``VAANI_ESC_DOUBLE_S=0`` restores single-press cancel.
+    """
+
+    def __init__(self, window_s: float | None = None, clock: Callable[[], float] | None = None):
+        self.window_s = esc_double_window_s() if window_s is None else window_s
+        self._clock = clock or time.monotonic
+        self._armed_at: float | None = None
+
+    def press(self) -> bool:
+        """Register one Esc press (key-down edge); True means cancel now."""
+        if self.window_s <= 0:
+            return True
+        now = self._clock()
+        if self._armed_at is not None and now - self._armed_at <= self.window_s:
+            self._armed_at = None
+            return True
+        self._armed_at = now
+        return False
+
+    def reset(self) -> None:
+        self._armed_at = None
+
 @dataclass(frozen=True)
 class HotkeyRegistration:
     mode: str
@@ -196,6 +236,7 @@ class XInputHotkeyManager:
         self.super_keys = {133, 134} # Super_L / Super_R
         self.space, self.escape = 65, 9
         self._escape_seen = False
+        self._escape_gate = EscapeGate()
 
     def _resolve_keycodes(self) -> None:
         try:
@@ -276,7 +317,7 @@ class XInputHotkeyManager:
                 }
                 if self.escape in down and not self._escape_seen:
                     self._escape_seen = True
-                    if self.on_cancel:
+                    if self.on_cancel and self._escape_gate.press():
                         self.on_cancel()
                 elif self.escape not in down:
                     self._escape_seen = False
@@ -552,6 +593,7 @@ class MiddleButtonHotkeyManager:
         self._saved_scroll_button: str | None = None
         self._escape = 9
         self._escape_seen = False
+        self._escape_gate = EscapeGate(clock=clock)
         self._session_active = False
         self._held_mode: str | None = None
         self._ignore_until_up = False
@@ -725,6 +767,17 @@ class MiddleButtonHotkeyManager:
         except Exception:
             return False
         return bool(re.search(rf"key\[{self._escape}\]=down", out))
+
+    def on_escape_press(self) -> None:
+        """One Esc key-down. The first press of a pair only arms the cancel."""
+        if self._escape_gate.press():
+            try:
+                import logging
+
+                logging.getLogger("vaani").info("event=esc_double_cancel")
+            except Exception:
+                pass
+            self._cancel_now()
 
     def _cancel_now(self) -> None:
         """Esc (or equivalent): abort session; only ignore middle-button if it is down."""
@@ -1073,7 +1126,7 @@ class MiddleButtonHotkeyManager:
                     esc = self._escape_down(dpy)
                     if esc and not self._escape_seen:
                         self._escape_seen = True
-                        self._cancel_now()
+                        self.on_escape_press()
                     elif not esc:
                         self._escape_seen = False
 
