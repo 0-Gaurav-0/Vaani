@@ -396,7 +396,7 @@ def _run_x11(settings: Settings) -> int:
                 extras.append("say “hey Vaani” to start assistant")
         logger.info(
             "startup complete; hold ThinkPad middle button to dictate (release to stop); "
-            "double-press+hold for assistant; Esc cancels while pill is up; "
+            "double-press+hold for assistant; Esc twice cancels while pill is up; "
             "agent handoffs dismiss the pill when Hermes accepts the task"
             + (("; " + "; ".join(extras)) if extras else "")
         )
