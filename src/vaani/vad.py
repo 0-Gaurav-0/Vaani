@@ -7,10 +7,11 @@ Why this exists (RCA 2026-11-10, from the 48 h chunk archive):
   trailing words: "...does not [do it properly, so please fix that]" was
   trimmed away before upload.
 * The old energy speech gate passed keyboard clicks and coughs (RMS up to
-  0.5). All 17 archived packets with zero Silero speech came back from
-  Whisper as invented text ("Undertekster av Amara.org-gemenskapen",
-  "Takk for ating med", "The first", the Hindi prompt echo
-  "bhej doonga, phir dashboard check kar dena") and were pasted.
+  0.5). Of the 18 archived packets with at most 0.03 s of Silero speech
+  (out of 579), 15 came back from Whisper as invented text that was pasted
+  ("Undertekster av Amara.org-gemenskapen", "Takk for ating med",
+  "The first", the Hindi prompt echo "bhej doonga, phir dashboard check
+  kar dena"); the other 3 returned nothing.
 
 Silero VAD (MIT, 2.3 MB ONNX, ~4 ms CPU per second of audio) scores each
 32 ms frame. Dictation uses the scores to skip packets without speech, to
