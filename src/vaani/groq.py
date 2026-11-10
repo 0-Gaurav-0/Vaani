@@ -612,6 +612,18 @@ def _english_response(response: httpx.Response) -> bool:
         return False
 
 
+# Packets Whisper does not label English go to Gemini (see
+# GroqClient._gemini_non_english). The wait is bounded; on timeout the old
+# Whisper path runs.
+GEMINI_NON_EN_TIMEOUT_S = 10.0
+
+
+def hindi_gemini_enabled() -> bool:
+    """``VAANI_HINDI_GEMINI=0`` keeps non-English packets on Whisper only."""
+    flag = os.environ.get("VAANI_HINDI_GEMINI", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
 def alt_transcription_model(primary: str) -> str | None:
     """``VAANI_STT_ALT_MODEL``: backup model id, or ``off``."""
     alt = os.environ.get("VAANI_STT_ALT_MODEL", ALT_TRANSCRIPTION_MODEL).strip()
@@ -1123,6 +1135,53 @@ class GroqClient:
                 except OSError:
                     pass
 
+    def _gemini_non_english(
+        self, path: Path, *, cancel: Event | None, reason: str, started: float
+    ) -> TranscriptResult | None:
+        """Gemini transcript for a packet Whisper did not label English.
+
+        2026-11-10, five such archive packets: four were English speech that
+        Whisper labelled Hindi/Marathi and then *translated* into Hindi
+        ("agar aap ise dekh sakte hain…" for "If you look at it, I can
+        actually select the template"); one was real Hindi, which the
+        Whisper path garbled ("dekhana padega YouTube" for "dekhna padega ye
+        toh"). Gemini returned the right English or natural Hinglish for all
+        five, in 4-7 s. None (→ old Whisper path) when off, unavailable,
+        in quota cooldown, failed, or slower than ``GEMINI_NON_EN_TIMEOUT_S``.
+        """
+        if not hindi_gemini_enabled():
+            return None
+        from .gemini_stt import gemini_api_key, transcribe_with_gemini
+
+        gkey = gemini_api_key()
+        if not gkey or self._gemini_in_cooldown():
+            return None
+        try:
+            gem = transcribe_with_gemini(
+                path, gkey, cancel=cancel, clock=self._clock, logger=self._logger,
+                timeout_s=GEMINI_NON_EN_TIMEOUT_S,
+            )
+        except GroqError as exc:
+            if exc.category == "cancelled":
+                raise
+            if exc.category == "quota":
+                self._note_gemini_quota_fail()
+            self._logger.warning("event=gemini_non_en_fallback detail=%s", exc.category)
+            return None
+        except Exception as exc:
+            self._logger.warning("event=gemini_non_en_fallback detail=%s", type(exc).__name__)
+            return None
+        self._note_gemini_success()
+        final = guard_transcription(gem.text or "") or ""
+        self._logger.info(
+            "event=groq_transcribe_pick provider=gemini reason=%s_gemini chars=%s elapsed=%.2f preview=%r",
+            reason,
+            len(final),
+            self._clock() - started,
+            (final[:80] + "…") if len(final) > 80 else final,
+        )
+        return TranscriptResult(final, "en" if looks_like_english_prose(final) else "hi")
+
     def _transcribe_auto(
         self, path: Path, key: str, *, cancel: Event | None, started: float
     ) -> TranscriptResult:
@@ -1149,6 +1208,10 @@ class GroqClient:
             # old forced-Hindi retry with a Hindi prompt turned these packets
             # into prompt echoes ("bhej doonga, phir dashboard check kar dena").
             lang, reason = "en", f"{reason}_latin_en"
+        if lang != "en":
+            gem = self._gemini_non_english(path, cancel=cancel, reason=reason, started=started)
+            if gem is not None:
+                return gem
         if lang not in {"en", "hi"}:
             try:
                 hi_res = self.transcribe(

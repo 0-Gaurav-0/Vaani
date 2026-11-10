@@ -80,6 +80,7 @@ def transcribe_with_gemini(
     clock: Callable[[], float] = time.monotonic,
     logger: logging.Logger = LOGGER,
     transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 90.0,
 ) -> TranscriptResult:
     """Upload audio to Gemini generateContent; return Latin transcript."""
     if cancel and cancel.is_set():
@@ -119,7 +120,7 @@ def transcribe_with_gemini(
             model_id,
             mime,
         )
-        timeout = httpx.Timeout(90.0, connect=15.0)
+        timeout = httpx.Timeout(timeout_s, connect=min(15.0, timeout_s))
         with httpx.Client(transport=transport, timeout=timeout) as client:
             response = client.post(url, params={"key": key}, json=payload)
         if cancel and cancel.is_set():

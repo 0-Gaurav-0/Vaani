@@ -13,3 +13,5 @@ def _deterministic_stt_defaults(monkeypatch):
     """
     monkeypatch.setenv("VAANI_VAD", "energy")
     monkeypatch.setenv("VAANI_STT_ALT_MODEL", "off")
+    # Non-English packets stay on Whisper unless a test opts in to Gemini.
+    monkeypatch.setenv("VAANI_HINDI_GEMINI", "off")

@@ -122,6 +122,7 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `VAANI_STT_HEDGE_S` | Seconds before a slow request also asks the backup model; default 2.5 |
 | `VAANI_STT_SPECULATE_S` | Pause before the pending audio is transcribed early; default 1.0, `0` disables |
 | `VAANI_ESC_DOUBLE_S` | Esc double-press window; default 0.6 seconds, `0` restores single-press cancel |
+| `VAANI_HINDI_GEMINI=0` | Keep packets that Whisper does not label English on Whisper (default: send them to Gemini) |
 
 Meeting mode uses the model configured in
 [`meeting/gemini.py`](src/vaani/meeting/gemini.py), separately from
@@ -185,6 +186,13 @@ are kept. Uploads use Opus. A pause of one second starts an early
 transcription of the pending audio; if you stop without speaking again, that
 result is pasted at once. A slow or rate-limited `whisper-large-v3` request
 also asks `whisper-large-v3-turbo`, which has its own Groq quota.
+
+Packets that Whisper does not label English go to Gemini (`GEMINI_API_KEY`,
+`VAANI_GEMINI_MODEL`, default `gemini-2.5-flash`) for natural Latin Hinglish.
+Whisper often labels accented English as Hindi or Marathi and then translates
+it into Hindi; Gemini returns the English that was spoken. These packets take
+about 5 seconds longer. If Gemini fails, the Whisper path runs. Gemini's free
+tier allows Google to use the audio; set `VAANI_HINDI_GEMINI=0` to avoid it.
 
 A single Esc press does not cancel: Esc is read globally, and a press meant
 for another app used to delete the dictation. Press Esc twice to cancel.

@@ -19,6 +19,10 @@ Root causes came from the 48-hour chunk archive, logs, and history.
   Uploads use Opus instead of FLAC and drop long pauses. Packets are cut
   from 10 seconds instead of 20. A pause starts an early transcription, and
   a slow or rate-limited request also asks the backup model.
+- Hindi and misdetected English. Whisper labelled accented English as Hindi or
+  Marathi and pasted a Hindi translation; real Hindi came out garbled. Packets
+  that Whisper does not label English now go to Gemini 2.5 Flash.
+- No loud chime when dictation stops.
 - Accidental cancel. Esc must be pressed twice within 0.6 seconds.
 - Pill buttons that did not respond. The pill could sit over the GNOME top
   bar, where GNOME Shell receives the clicks. The pill now stays inside the

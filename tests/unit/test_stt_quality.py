@@ -146,3 +146,69 @@ def test_backup_off_sends_one_request(tmp_path):
     c = GroqClient(transport=httpx.MockTransport(handler), sleep=lambda _: None)
     assert c.transcribe(_audio(tmp_path), "k", language=None, prompt=None).text == "ok"
     assert seen == ["whisper-large-v3"]
+
+
+# ---- packets Whisper does not label English go to Gemini ----------------------
+
+def _gemini_on(monkeypatch, result=None, error=None):
+    from vaani.groq import GroqError as _GE
+
+    monkeypatch.setenv("VAANI_HINDI_GEMINI", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    calls = []
+
+    def fake_gemini(path, key, **kw):
+        calls.append(kw.get("timeout_s"))
+        if error:
+            raise _GE(error)
+        return TranscriptResult(result, "gemini")
+
+    monkeypatch.setattr("vaani.gemini_stt.transcribe_with_gemini", fake_gemini)
+    return calls
+
+
+def test_english_misread_as_marathi_uses_gemini_english(tmp_path, monkeypatch):
+    calls = _gemini_on(monkeypatch, result="The thing with that is that we need to consider the pricing first.")
+
+    def fake(audio, key, *, language=None, prompt=None, **_):
+        return TranscriptResult("जब आप परिचित करना नहीं है", "marathi")
+
+    out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
+    # guard_transcription drops the final period, as for every packet.
+    assert out.text == "The thing with that is that we need to consider the pricing first"
+    assert out.language == "en" and calls == [10.0]
+
+
+def test_hindi_packet_uses_gemini_hinglish(tmp_path, monkeypatch):
+    _gemini_on(monkeypatch, result="Pata nahi yaar ye sahi se kaam kar raha hai ki nahi. Dekhna padega ye toh.")
+    seen = []
+
+    def fake(audio, key, *, language=None, prompt=None, **_):
+        seen.append(language)
+        return TranscriptResult("पता नहीं यह सही से काम कर रहा है", "hindi")
+
+    out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
+    assert out.text.startswith("Pata nahi yaar") and out.language == "hi"
+    assert seen == [None]  # no Whisper Hindi retry when Gemini answered
+
+
+def test_gemini_failure_falls_back_to_whisper_path(tmp_path, monkeypatch):
+    _gemini_on(monkeypatch, error="network")
+    seen = []
+
+    def fake(audio, key, *, language=None, prompt=None, **_):
+        seen.append(language)
+        return TranscriptResult("मुझे कल की मीटिंग के बारे में बताओ", "hindi")
+
+    out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
+    assert out.text and seen[0] is None and "hi" in seen  # old codemix retry ran
+
+
+def test_english_packet_never_calls_gemini(tmp_path, monkeypatch):
+    calls = _gemini_on(monkeypatch, result="should not be used")
+
+    def fake(audio, key, *, language=None, **_):
+        return TranscriptResult("Can you check the dashboard today?", "english")
+
+    out = _client(fake).transcribe_hinglish(_wav(tmp_path), "k")
+    assert out.text == "Can you check the dashboard today?" and calls == []
