@@ -71,14 +71,17 @@ def _durations(calls):
 
 
 def test_chunker_transcribes_packets_and_tail(tmp_path):
-    pcm = _tone(1.2) + _silence(0.6) + _tone(1.2) + _silence(0.6) + _tone(0.8)
+    pcm = _tone(1.2, 0.2) + _silence(0.6) + _tone(1.2, 0.4) + _silence(0.6) + _tone(0.8, 0.6)
     path = _wav(tmp_path / "rec.wav", pcm)
-    seen, texts = [], iter(["one", "two", "three", "four"])
+    seen = []
 
     def transcribe(chunk: Path) -> str:
         seen.append(chunk)
-        _ = _durations([chunk])  # file must exist + be a valid WAV while transcribing
-        return next(texts)
+        with wave.open(str(chunk), "rb") as wav:
+            count = wav.getnframes()
+            peak = max(struct.unpack(f"<{count}h", wav.readframes(count)))
+        # Identify packets by audio, regardless of when a worker starts.
+        return ("one", "two", "three")[round(peak / (0.2 * 32767)) - 1]
 
     c = ChunkedTranscriber(
         path, transcribe, min_chunk_s=1.0, max_chunk_s=30, speculate_s=0, overlap_s=0, poll_s=0.01, workers=1

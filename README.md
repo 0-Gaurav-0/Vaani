@@ -109,7 +109,7 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `GEMINI_API_KEY` | Gemini dictation and meeting transcription |
 | `VAANI_USE_GEMINI=1` | Enable Gemini dictation; a key alone does not enable it |
 | `VAANI_GEMINI_QUOTA_FALLBACK=1` | Use Gemini for dictation when Groq reaches its quota |
-| `VAANI_DICTATION_STT=local` | Stream regular dictation through the local Shruti model |
+| `VAANI_DICTATION_STT=local` | Transcribe regular dictation in the background with the local Shruti model |
 | `VAANI_MEETING_TRANSCRIPTION=cli` | Transcribe meeting audio locally and format with Codex CLI, then Claude Code if needed |
 | `VAANI_MEETING_TRANSCRIPTION=0` | Save meeting audio locally and pause automatic transcription |
 | `VAANI_GEMINI_MODEL` | Dictation model override; default `gemini-2.5-flash` |
@@ -186,8 +186,9 @@ to download the runtime. Place the runtime library and
 `dictation-models` directory under Vaani's data directory. On Linux the library
 is `libcactus.so`. Set `VAANI_DICTATION_STT=local` and restart Vaani.
 
-Local mode processes one second of microphone audio at a time and finishes the
-remaining audio after release. It keeps audio on the device. Smart dictation
+Local mode transcribes short packets at natural pauses or after eight seconds
+of continuous speech. It finishes the remaining audio after release and keeps
+all microphone audio on the device. Smart dictation
 handles explicit corrections such as “Tuesday, no, Wednesday” before paste.
 Use literal dictation to keep the spoken correction words. Assistant mode
 keeps its configured cloud transcription and routing.

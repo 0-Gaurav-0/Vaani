@@ -55,7 +55,7 @@ from .delivery import DeliveryStatus
 from .memory import append_turn, load_context
 from .session_archive import SessionArchive, preserve_recording
 from .stt_chunks import ChunkedTranscriber, chunked_stt_enabled
-from .local_dictation import LocalDictation, LiveLocalDictation
+from .local_dictation import LocalDictation
 from .spoken_corrections import apply_spoken_corrections
 from . import vad
 
@@ -184,7 +184,7 @@ class Controller:
         self._snap_armed_session = False
         self._snap_watcher: Any = None
         # Long dictation: packets transcribed while still recording.
-        self._chunker: ChunkedTranscriber | LiveLocalDictation | None = None
+        self._chunker: ChunkedTranscriber | None = None
         self.handsfree = False
         # Action preview (assistant): card shows heard text + planned action,
         # auto-runs after confirm_seconds unless cancelled. 0 disables.
@@ -309,7 +309,7 @@ class Controller:
         local_stt = self._local_dictation()
         if local_stt is not None and path is not None:
             try:
-                self._chunker = local_stt.start(Path(path))
+                self._chunker = local_stt.start(Path(path), cancel=self._cancel)
             except Exception as exc:
                 self.logger.warning("event=local_stt_stream_failed detail=%s", type(exc).__name__)
             return
