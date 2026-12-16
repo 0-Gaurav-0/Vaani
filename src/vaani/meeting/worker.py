@@ -21,8 +21,9 @@ from pathlib import Path
 from .assemble import assemble, to_markdown
 from .gemini import GeminiTranscriber, QuotaError
 from .job import FAILED, PREPARED, RECORDED, TERMINAL, TRANSCRIBED, WRITTEN, MeetingJob, find_jobs, next_retry_at
+from .local_stt import LocalMeetingTranscriber
 from .prepare import prepare
-from .util import default_root, gemini_key, notify
+from .util import default_root, gemini_key, meeting_transcription_enabled, meeting_transcription_uses_cli, notify
 
 LOGGER = logging.getLogger("vaani")
 
@@ -43,18 +44,22 @@ JITTER_S = (1.0, 5.0)
 MAX_ROUNDS = 40
 
 
-def run_job(job: MeetingJob, transcriber: GeminiTranscriber | None) -> None:
+def run_job(
+    job: MeetingJob, transcriber: GeminiTranscriber | LocalMeetingTranscriber | None
+) -> None:
+    local = isinstance(transcriber, LocalMeetingTranscriber)
+    suffix = ".local.json" if local else ".json"
     if job.state == RECORDED:
         parts = prepare(job.dir, mix_system=job.output == "headphones")
         job.advance(PREPARED, parts=parts)
         LOGGER.info("event=meeting_prepared dir=%s parts=%s", job.dir.name, len(parts))
-    if job.state == PREPARED:
-        if transcriber is None:
-            raise RuntimeError("GEMINI_API_KEY missing")
+    if job.state == PREPARED or (local and job.state == TRANSCRIBED):
         for part in job.parts:
-            out = job.dir / "parts" / (Path(part["file"]).stem + ".json")
+            out = job.dir / "parts" / Path(part["file"]).with_suffix(suffix)
             if out.is_file():
                 continue  # done in an earlier run; never spend quota twice
+            if transcriber is None:
+                raise RuntimeError("GEMINI_API_KEY missing")
             body = transcriber.transcribe(job.dir / "parts" / part["file"])
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
@@ -62,13 +67,18 @@ def run_job(job: MeetingJob, transcriber: GeminiTranscriber | None) -> None:
             if job.quota_streak:  # progress: the next 429 starts a fresh backoff
                 job.quota_streak = 0
                 job.save()
-        job.advance(TRANSCRIBED)
+        if job.state == PREPARED:
+            job.advance(TRANSCRIBED)
     if job.state == TRANSCRIBED:
         bodies = [
-            json.loads((job.dir / "parts" / (Path(p["file"]).stem + ".json")).read_text(encoding="utf-8"))
+            json.loads((job.dir / "parts" / Path(p["file"]).with_suffix(suffix)).read_text(encoding="utf-8"))
             for p in job.parts
         ]
         turns = assemble(job.parts, bodies)
+        if local:
+            from .cli_format import format_turns
+
+            turns = format_turns(turns)
         title = f"Meeting {job.dir.name}"
         (job.dir / "transcript.md").write_text(to_markdown(title, turns), encoding="utf-8")
         job.advance(WRITTEN)
@@ -114,14 +124,21 @@ def _pending(root: Path) -> int:
     return sum(1 for job in find_jobs(root) if job.state not in TERMINAL)
 
 
-def process_all(root: Path, transcriber: GeminiTranscriber | None, *, clock=time.time) -> int:
+def _switches_to_cli(job: MeetingJob, local: bool) -> bool:
+    return local and job.state not in TERMINAL and job.transcription_backend != "cli"
+
+
+def process_all(
+    root: Path, transcriber: GeminiTranscriber | LocalMeetingTranscriber | None, *, clock=time.time
+) -> int:
     """Run every due job. Returns the number still pending.
 
     Stops at the first quota pause: the limit is per account, so the next job
     would only upload its audio to get the same 429.
     """
+    local = isinstance(transcriber, LocalMeetingTranscriber)
     for job in find_jobs(root):
-        if not job.due(clock()):
+        if not (job.due(clock()) or _switches_to_cli(job, local)):
             continue
         lock = open(job.dir / ".lock", "w")
         try:
@@ -131,6 +148,13 @@ def process_all(root: Path, transcriber: GeminiTranscriber | None, *, clock=time
             continue  # another worker has it
         try:
             job = MeetingJob.load(job.dir)  # re-read under the lock
+            if _switches_to_cli(job, local):
+                job.transcription_backend = "cli"
+                job.retry_after = 0.0
+                job.quota_streak = job.attempts = 0
+                job.save()
+            elif not job.due(clock()):
+                continue
             run_job(job, transcriber)
         except QuotaError as exc:
             job.quota_streak += 1
@@ -159,7 +183,7 @@ def process_all(root: Path, transcriber: GeminiTranscriber | None, *, clock=time
 
 def drain(
     root: Path,
-    transcriber: GeminiTranscriber | None,
+    transcriber: GeminiTranscriber | LocalMeetingTranscriber | None,
     *,
     clock=time.time,
     sleep=time.sleep,
@@ -174,12 +198,16 @@ def drain(
     of jobs still pending.
     """
     jitter = jitter or (lambda: random.uniform(*JITTER_S))
+    local = isinstance(transcriber, LocalMeetingTranscriber)
     seen: set[tuple[str, str, float]] = set()
     waited = 0.0
     for _ in range(max_rounds):
         now = clock()
         jobs = find_jobs(root)
-        due = {(str(j.dir), j.state, j.retry_after) for j in jobs if j.due(now)}
+        due = {
+            (str(job.dir), job.state, job.retry_after) for job in jobs
+            if job.due(now) or _switches_to_cli(job, local)
+        }
         if due - seen:
             seen |= due
             process_all(root, transcriber, clock=clock)
@@ -200,7 +228,11 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     root = Path(argv[0]) if argv else default_root()
     from ..config import Settings
+    from ..secrets import load_env_file
 
+    load_env_file(Path.home() / ".config" / "vaani" / "vaani.env")
+    if not meeting_transcription_enabled():
+        return 0
     # Own file: two processes rotating vaani.log would clobber each other.
     log_dir = Settings.from_home().log_dir
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -211,11 +243,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)  # request lines carry upload ids
     try:
-        os.nice(10)
+        priority = os.nice(0)
+        if priority < 10:
+            os.nice(10 - priority)
     except OSError:
         pass
-    key = gemini_key()
-    transcriber = GeminiTranscriber(key) if key else None
+    if meeting_transcription_uses_cli():
+        transcriber = LocalMeetingTranscriber()
+    else:
+        key = gemini_key()
+        transcriber = GeminiTranscriber(key) if key else None
     sweep_old_audio(root)
     return 1 if drain(root, transcriber) else 0
 

@@ -20,7 +20,7 @@ from typing import Callable
 
 from .job import TERMINAL, MeetingJob, find_jobs, next_retry_at
 from .recorder import MAX_MEETING_S, WARN_BEFORE_MAX_S, MeetingRecorder
-from .util import notify
+from .util import meeting_transcription_enabled, meeting_transcription_uses_cli, notify
 
 LOGGER = logging.getLogger("vaani")
 
@@ -172,9 +172,12 @@ class MeetingControl:
             return False
         self._logger.info("event=meeting_finish reason=%s", reason)
         self._sound("stop")
-        notify("Meeting saved", "Transcribing in the background; you'll get a notification.")
-        self._spawn()
-        self._kick.set()  # retry loop: a job is pending now, re-plan its next check
+        if meeting_transcription_enabled():
+            notify("Meeting saved", "Transcribing in the background; you'll get a notification.")
+            self._spawn()
+            self._kick.set()  # retry loop: a job is pending now, re-plan its next check
+        else:
+            notify("Meeting saved", f"Transcription is paused. Audio saved in {job.dir}")
         return True
 
     def _loop(self, token: int) -> None:
@@ -209,7 +212,13 @@ class MeetingControl:
         closed = self.recorder.adopt()
         if self.recorder.active:
             self._begin_session()
-        if closed or any(job.due() for job in find_jobs(self.root)):
+        if not meeting_transcription_enabled():
+            return
+        local = meeting_transcription_uses_cli()
+        if closed or any(
+            (local and job.state not in TERMINAL and job.transcription_backend != "cli") or job.due()
+            for job in find_jobs(self.root)
+        ):
             self._spawn()
         threading.Thread(target=self._retry_loop, daemon=True, name="vaani-meeting-retry").start()
 

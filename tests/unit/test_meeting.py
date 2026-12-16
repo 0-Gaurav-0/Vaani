@@ -468,6 +468,60 @@ def test_control_r_starts_single_r_ignored_rr_stops_and_pill_hides(monkeypatch):
     assert c.shortcut(1) and rec.starts == 2  # next meeting right away
 
 
+def test_paused_meeting_transcription_saves_recording_without_spawning(monkeypatch):
+    monkeypatch.setenv("VAANI_MEETING_TRANSCRIPTION", "0")
+    c, rec, _, spawned, _ = _control(monkeypatch)
+    assert c.shortcut(1) and rec.active
+    assert c.shortcut(2) and not rec.active
+    assert spawned == []
+
+
+def test_paused_worker_leaves_meeting_queue_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("VAANI_MEETING_TRANSCRIPTION", "0")
+
+    def unexpected(*args):
+        pytest.fail("Paused meetings must not read credentials or process the queue")
+
+    monkeypatch.setattr(worker, "gemini_key", unexpected)
+    monkeypatch.setattr(worker, "drain", unexpected)
+    assert worker.main([str(tmp_path)]) == 0
+
+
+def test_cli_worker_resumes_legacy_job_with_no_gemini_upload(tmp_path, monkeypatch):
+    from vaani.meeting import cli_format
+
+    monkeypatch.setenv("VAANI_MEETING_TRANSCRIPTION", "cli")
+    directory = tmp_path / "meeting"
+    parts = directory / "parts"
+    parts.mkdir(parents=True)
+    (parts / "part-01.json").write_text("{}", encoding="utf-8")  # legacy provider data
+    job = MeetingJob(
+        directory, state="transcribed", parts=[{"file": "part-01.flac", "start": 0, "cut": 0}],
+        retry_after=time.time() + 3600, quota_streak=1,
+    )
+    monkeypatch.setattr(worker, "gemini_key", lambda: pytest.fail("Gemini key was read"))
+    monkeypatch.setattr(worker, "notify", lambda *a: None)
+    monkeypatch.setattr(worker.LocalMeetingTranscriber, "transcribe", lambda self, audio: {
+        "words": [{"text": "hello", "start": 1, "end": 2, "speaker": "spk:1"}],
+    })
+    agents = []
+
+    def format_using_agent(agent, rows):
+        agents.append(agent)
+        if agent == "codex":
+            raise FileNotFoundError
+        return ["Hello."]
+
+    monkeypatch.setattr(cli_format, "_run_agent", format_using_agent)
+    job.save()
+    assert worker.main([str(tmp_path)]) == 0
+    assert agents == ["codex", "claude"]
+    assert "Speaker 1** [00:00:01]" in (directory / "transcript.md").read_text()
+    assert "Hello." in (directory / "transcript.md").read_text()
+    assert (parts / "part-01.local.json").exists()
+    assert (parts / "part-01.json").read_text() == "{}"
+
+
 def test_control_pill_pause_resume_stop(monkeypatch):
     c, rec, pill, spawned, cues = _control(monkeypatch)
     c.shortcut(1)

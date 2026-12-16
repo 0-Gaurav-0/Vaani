@@ -1,4 +1,4 @@
-"""Merge per-part Gemini words into one speaker-labelled transcript.
+"""Merge per-part words into one speaker-labelled transcript.
 
 Parts after the first start ``OVERLAP_S`` before their cut. Words both parts
 heard in that overlap (same normalised text, within ``MATCH_S``) vote on which
@@ -57,17 +57,25 @@ def link_speakers(prev: list[tuple[float, str, int]], cur: list[tuple[float, str
 
 
 def assemble(parts: list[dict], bodies: list[dict]) -> list[Turn]:
-    """``parts``: specs from prepare (start, cut, end); ``bodies``: Gemini JSON per part."""
+    """Combine local word data or older Gemini responses with the part timings."""
     next_id = 1
     turns: list[Turn] = []
     prev_overlap: list[tuple[float, str, int]] = []
     for part, body in zip(parts, bodies):
-        blocks, words = parse_words(body)
+        if "words" in body:
+            blocks = []
+            words = [Word(**word, block=0, si=-1, ei=-1) for word in body["words"]]
+        else:
+            blocks, words = parse_words(body)
         start, cut = float(part["start"]), float(part["cut"])
         abs_words = [(start + w.start, w) for w in words]
         overlap_end = cut  # words before the cut belong to the previous part
-        cur_overlap = [(t, _norm(w.text), w.speaker) for t, w in abs_words if t < overlap_end]
+        cur_overlap = [
+            (t, _norm(w.text), w.speaker) for t, w in abs_words
+            if t < overlap_end and w.speaker != "spk:?"
+        ]
         mapping = link_speakers(prev_overlap, cur_overlap) if prev_overlap else {}
+        mapping["spk:?"] = 0
         for _, w in abs_words:
             if w.speaker not in mapping:
                 mapping[w.speaker] = next_id
@@ -79,7 +87,8 @@ def assemble(parts: list[dict], bodies: list[dict]) -> list[Turn]:
         if nxt < len(parts):
             from_t = float(parts[nxt]["start"])
             prev_overlap = sorted(
-                (t, _norm(w.text), mapping[w.speaker]) for t, w in abs_words if t >= from_t
+                (t, _norm(w.text), mapping[w.speaker]) for t, w in abs_words
+                if t >= from_t and w.speaker != "spk:?"
             )
     return _merge_adjacent(turns)
 
@@ -128,7 +137,7 @@ def to_markdown(title: str, turns: list[Turn], names: dict[int, str] | None = No
     names = names or {}
     lines = [f"# {title}", ""]
     for turn in turns:
-        who = names.get(turn.speaker, f"Speaker {turn.speaker}")
+        who = names.get(turn.speaker, f"Speaker {turn.speaker}" if turn.speaker else "Unknown speaker")
         lines.append(f"**{who}** [{hms(turn.start)}]  ")
         lines.append(turn.text)
         lines.append("")

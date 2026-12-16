@@ -108,6 +108,9 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `GROQ_API_KEY` | Process-local override for the Groq keyring value |
 | `GEMINI_API_KEY` | Gemini dictation and meeting transcription |
 | `VAANI_USE_GEMINI=1` | Enable Gemini dictation; a key alone does not enable it |
+| `VAANI_GEMINI_QUOTA_FALLBACK=1` | Use Gemini for dictation when Groq reaches its quota |
+| `VAANI_MEETING_TRANSCRIPTION=cli` | Transcribe meeting audio locally and format with Codex CLI, then Claude Code if needed |
+| `VAANI_MEETING_TRANSCRIPTION=0` | Save meeting audio locally and pause automatic transcription |
 | `VAANI_GEMINI_MODEL` | Dictation model override; default `gemini-2.5-flash` |
 | `OPENROUTER_API_KEY` | Optional Jev assistant routing and answers |
 | `VAANI_JEV=0` | Disable Jev |
@@ -235,11 +238,22 @@ configuration and is not required for dictation.
 
 ## Meeting mode
 
-1. Set `GEMINI_API_KEY` locally.
+1. Set `GEMINI_API_KEY` for the Gemini worker or select local transcription below.
 2. Hold the TrackPoint middle button and press R to start.
 3. Use the separate red pill to pause or resume capture.
 4. Press the pill stop button, or use TrackPoint plus R twice, to finish.
 5. Wait for the notification that the transcript is ready.
+
+For local transcription, install the `linux,meeting-cli` extras and set
+`VAANI_MEETING_TRANSCRIPTION=cli`. Cache the multilingual faster-whisper
+`small` model with `python -c 'from faster_whisper.utils import download_model; download_model("small")'`.
+In Vaani's data directory, place the ONNX models in `meeting-models`. Save the
+[pyannote segmentation model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2)
+from the archive as `segmentation.onnx` and the
+[speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)
+as `speaker-embedding.onnx`. Sign in to Codex CLI or Claude Code. The CLI
+receives transcript text for punctuation and capitalization. A failed
+formatting run keeps the local transcript data for the next retry.
 
 The recording cap is four hours of captured time. Pauses do not count toward
 that cap. A warning appears five minutes before the cap.
@@ -269,7 +283,8 @@ Vaani uses cloud services. It is not an offline transcription tool.
 | Data | Destination or local location |
 |---|---|
 | Dictation audio | Groq, or Google when Gemini dictation is enabled |
-| Meeting audio parts | Google Gemini |
+| Meeting audio parts | Local in CLI mode, Google Gemini in Gemini mode |
+| Meeting transcript in CLI mode | Codex CLI or Claude Code for text formatting |
 | Assistant text and context | Configured OpenRouter, Hermes, Codex, or computer-use provider |
 | Raw and final dictation text | `~/.local/share/vaani/history.sqlite3` |
 | Dictation chunk audio and text | `~/.local/share/vaani/sessions/` |

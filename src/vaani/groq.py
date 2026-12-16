@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import math
 import os
 import re
 import threading
@@ -711,11 +712,17 @@ class GroqClient:
     def _groq_in_quota_cooldown(self) -> bool:
         return self._clock() < self._quota_skip_until
 
-    def _note_groq_quota_fail(self) -> None:
-        self._quota_skip_until = self._clock() + GROQ_QUOTA_COOLDOWN_S
+    def _note_groq_quota_fail(self, retry_after: str | None) -> None:
+        try:
+            delay = float(retry_after or "")
+        except ValueError:
+            delay = GROQ_QUOTA_COOLDOWN_S
+        if not math.isfinite(delay) or delay <= 0:
+            delay = GROQ_QUOTA_COOLDOWN_S
+        self._quota_skip_until = self._clock() + delay
         self._logger.warning(
             "event=groq_quota_cooldown seconds=%.0f",
-            GROQ_QUOTA_COOLDOWN_S,
+            delay,
         )
 
     def _note_groq_success(self) -> None:
@@ -965,7 +972,7 @@ class GroqClient:
             )
             if response.status_code >= 400:
                 if response.status_code in (402, 429):
-                    self._note_groq_quota_fail()
+                    self._note_groq_quota_fail(response.headers.get("Retry-After"))
                     raise GroqError("quota")
                 raise GroqError("http")
             try:
@@ -1018,53 +1025,32 @@ class GroqClient:
         ``parallel``: start the Hindi pass alongside English instead of after it
         (assistant mode — short, often Hinglish commands; saves one round trip).
 
-        Gemini STT is opt-in (``VAANI_USE_GEMINI=1``); default is Groq-only.
+        Gemini can run first or back up Groq when it reaches its quota.
         """
+        from .gemini_stt import gemini_api_key, gemini_stt_enabled
+
         path = Path(audio)
         started = self._clock()
+        gemini_first = gemini_stt_enabled()
+        fallback_enabled = os.environ.get("VAANI_GEMINI_QUOTA_FALLBACK", "").strip().casefold() in {
+            "1", "true", "yes", "on",
+        }
+        fallback_key = gemini_api_key() if fallback_enabled else None
+        gemini_attempted = False
         try:
-            from .gemini_stt import gemini_api_key, gemini_stt_enabled, transcribe_with_gemini
-
-            if gemini_stt_enabled():
-                gkey = gemini_api_key()
-                if gkey and self._gemini_in_cooldown():
-                    self._logger.info(
-                        "event=gemini_cooldown_skip strikes=%s until_in=%.1f",
-                        self._gemini_quota_strikes,
-                        max(0.0, self._gemini_skip_until - self._clock()),
-                    )
-                elif gkey:
-                    try:
-                        gem = transcribe_with_gemini(
-                            path,
-                            gkey,
-                            cancel=cancel,
-                            clock=self._clock,
-                            logger=self._logger,
-                        )
-                        if gem.text:
-                            self._note_gemini_success()
-                            self._logger.info(
-                                "event=groq_transcribe_pick provider=gemini chars=%s "
-                                "elapsed=%.2f preview=%r",
-                                len(gem.text),
-                                self._clock() - started,
-                                (gem.text[:80] + "…") if len(gem.text) > 80 else gem.text,
-                            )
-                            return gem
-                    except GroqError as exc:
-                        if exc.category == "cancelled":
-                            raise
-                        if exc.category == "quota":
-                            self._note_gemini_quota_fail()
-                        self._logger.warning(
-                            "event=gemini_transcribe_fallback detail=%s", exc.category
-                        )
-                    except Exception as exc:
-                        self._logger.warning(
-                            "event=gemini_transcribe_fallback detail=%s",
-                            type(exc).__name__,
-                        )
+            if cancel is not None and cancel.is_set():
+                raise GroqError("cancelled", "request cancelled")
+            if fallback_key and self._groq_in_quota_cooldown():
+                gemini_attempted = True
+                gem = self._transcribe_gemini(path, fallback_key, cancel=cancel, reason="groq_quota")
+                if gem is not None:
+                    return gem
+                raise GroqError("quota", "Groq quota cooldown and Gemini unavailable")
+            if gemini_first and (gemini_key := gemini_api_key()):
+                gemini_attempted = True
+                gem = self._transcribe_gemini(path, gemini_key, cancel=cancel, reason="preferred")
+                if gem is not None:
+                    return gem
 
             if not parallel and stt_lang_mode() == "auto":
                 return self._transcribe_auto(path, key, cancel=cancel, started=started, context=context)
@@ -1175,12 +1161,46 @@ class GroqClient:
             return TranscriptResult(
                 picked, "en" if pick_reason == "en_prose" else "hi", candidates
             )
+        except GroqError as exc:
+            if exc.category == "quota" and fallback_key and not gemini_attempted:
+                gem = self._transcribe_gemini(path, fallback_key, cancel=cancel, reason="groq_quota")
+                if gem is not None:
+                    return gem
+            raise
         finally:
             if delete_audio:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _transcribe_gemini(
+        self, path: Path, key: str, *, cancel: Event | None, reason: str
+    ) -> TranscriptResult | None:
+        from .gemini_stt import transcribe_with_gemini
+
+        if self._gemini_in_cooldown():
+            self._logger.info("event=gemini_cooldown_skip strikes=%s", self._gemini_quota_strikes)
+            return None
+        try:
+            gem = transcribe_with_gemini(path, key, cancel=cancel, clock=self._clock, logger=self._logger)
+        except GroqError as exc:
+            if exc.category == "cancelled":
+                raise
+            if exc.category == "quota":
+                self._note_gemini_quota_fail()
+            self._logger.warning("event=gemini_transcribe_fallback detail=%s", exc.category)
+            return None
+        except Exception as exc:
+            self._logger.warning("event=gemini_transcribe_fallback detail=%s", type(exc).__name__)
+            return None
+        if not gem.text:
+            return None
+        self._note_gemini_success()
+        self._logger.info(
+            "event=groq_transcribe_pick provider=gemini reason=%s chars=%s", reason, len(gem.text)
+        )
+        return gem
 
     def _gemini_non_english(
         self, path: Path, *, cancel: Event | None, reason: str, started: float

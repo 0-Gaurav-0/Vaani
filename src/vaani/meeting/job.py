@@ -36,6 +36,7 @@ class MeetingJob:
     paused_total: float = 0.0  # seconds paused so far (not recorded)
     paused_since: float = 0.0  # epoch while paused, else 0
     quota_streak: int = 0  # quota pauses in a row without progress (0 = not quota-paused)
+    transcription_backend: str = ""
     errors: list[dict] = field(default_factory=list)  # last ERROR_HISTORY errors, kept on advance
 
     @property
