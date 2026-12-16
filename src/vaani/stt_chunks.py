@@ -16,7 +16,8 @@ Cut rules (frames are 32 ms):
 Speculation: after a pause of ``SPECULATE_PAUSE_S`` the pending packet is
 transcribed in the background without cutting it. If the user presses stop
 without speaking again, that answer is the tail and stop pastes at once. If
-they keep talking, the answer is dropped and the packet keeps growing.
+they keep talking, a completed answer can cover the first part of a short
+dictation when there is enough new speech to transcribe the tail separately.
 
 Each packet is reduced to speech with :func:`vaani.vad.plan` before upload.
 A packet without speech is never uploaded: Whisper turns silence, clicks and
@@ -435,6 +436,17 @@ class ChunkedTranscriber:
             return None
         return spec
 
+    def _completed_prefix(self) -> _Speculation | None:
+        spec = self._spec
+        if spec is None or spec.start != self._cut or not spec.future.done() or spec.future.cancelled():
+            return None
+        if spec.future.exception() is not None or not spec.future.result():
+            return None
+        # Very short tails benefit from retranscribing with the full context.
+        if vad.speech_seconds(self._stream.probs[spec.end :]) < SHORT_PACKET_SPEECH_S:
+            return None
+        return spec
+
     def _watch(self) -> None:
         while not self._stop.wait(self.poll_s):
             try:
@@ -490,11 +502,14 @@ class ChunkedTranscriber:
         """
         self.stop_watching(final_path)
         spec = self._usable_speculation()
+        prefix = None
         if not self._futures and spec is None:
-            # Short clip: the caller's whole-file path does the same VAD trim
-            # and keeps short dictations out of the chunk archive.
-            self._shutdown()
-            return None
+            prefix = self._completed_prefix()
+            if prefix is None:
+                # Whole-file fallback keeps short dictations out of the archive.
+                self._shutdown()
+                return None
+            self._cut = prefix.end
         tail = self._read(self._cut * FRAME_BYTES)
         tail_probs = list(self._stream.probs[self._cut :])
         tail_future: Future | None = None
@@ -514,7 +529,10 @@ class ChunkedTranscriber:
             else:
                 # The tail never waits behind a packet that is still uploading.
                 tail_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vaani-stt-tail")
-                tail_future = tail_pool.submit(self._job, len(self._futures), tail, tail_probs)
+                if prefix is not None:
+                    tail_future = tail_pool.submit(self._transcribe_packet, tail, tail_probs, "tail")
+                else:
+                    tail_future = tail_pool.submit(self._job, len(self._futures), tail, tail_probs)
         futures = [*self._futures, *([tail_future] if tail_future else [])]
         if not futures:
             self._shutdown()
@@ -541,6 +559,11 @@ class ChunkedTranscriber:
             self._shutdown()
             if tail_pool is not None:
                 tail_pool.shutdown(wait=False)
+        if prefix is not None:
+            if not parts:
+                return None
+            parts.insert(0, prefix.future.result())
+            self._logger.info("event=stt_speculative_prefix_used seconds=%.1f", prefix.end * FRAME_S)
         joined = " ".join(parts).strip()
         self._logger.info(
             "event=stt_chunks_joined chunks=%s tail_s=%.1f chars=%s",

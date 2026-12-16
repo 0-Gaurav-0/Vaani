@@ -170,6 +170,26 @@ def test_speculation_dropped_when_user_keeps_talking(tmp_path):
     assert c.finish(path) is None
 
 
+def test_completed_speculation_is_reused_before_a_long_tail(tmp_path):
+    path = _wav(tmp_path / "rec.wav", _tone(2.0) + _silence(1.5))
+    durations = []
+    texts = iter(("first phrase", "rest of the dictation"))
+
+    def transcribe(chunk: Path) -> str:
+        durations.extend(_durations([chunk]))
+        return next(texts)
+
+    c = ChunkedTranscriber(path, transcribe, min_chunk_s=20, speculate_s=1.0)
+    c._feed()
+    c._speculate()
+    assert c._spec.future.result(timeout=3) == "first phrase"
+    with path.open("ab") as fh:
+        fh.write(_tone(5.5))
+    assert c.finish(path) == "first phrase rest of the dictation"
+    assert len(durations) == 2
+    assert 5.4 <= durations[1] <= 7.1  # tail including the pause, with no repeated prefix speech
+
+
 def test_overlap_remainder_cuts_words_already_transcribed():
     from vaani.stt_chunks import overlap_remainder
 

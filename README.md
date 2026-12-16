@@ -190,7 +190,9 @@ sent. Packets without speech are not uploaded, because Whisper invents text
 for silence. Long pauses inside a packet are shortened, and soft word endings
 are kept. Uploads use Opus. A pause of one second starts an early
 transcription of the pending audio; if you stop without speaking again, that
-result is pasted at once. A slow or rate-limited `whisper-large-v3` request
+result is pasted at once. If you continue for at least four seconds of speech
+and the early result is ready, a short dictation uploads only the rest when you stop.
+A slow or rate-limited `whisper-large-v3` request
 also asks `whisper-large-v3-turbo`, which has its own Groq quota.
 
 Packets that Whisper does not label English go to Gemini (`GEMINI_API_KEY`,
