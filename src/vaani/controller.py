@@ -55,6 +55,8 @@ from .delivery import DeliveryStatus
 from .memory import append_turn, load_context
 from .session_archive import SessionArchive, preserve_recording
 from .stt_chunks import ChunkedTranscriber, chunked_stt_enabled
+from .local_dictation import LocalDictation, LiveLocalDictation
+from .spoken_corrections import apply_spoken_corrections
 from . import vad
 
 JEV_UNAVAILABLE = "Jev is unavailable right now (OpenRouter). Try again in a bit."
@@ -133,7 +135,8 @@ class Controller:
                  jev: Any | None = None, jev_first: bool = False,
                  jev_groq_fallback: bool = False,
                  warm_web: bool = False,
-                 session_archive_dir: str | os.PathLike[str] | None = None):
+                 session_archive_dir: str | os.PathLike[str] | None = None,
+                 local_stt: LocalDictation | None = None):
         self.recorder, self.groq, self.delivery, self.history = recorder, groq, delivery, history
         self.feedback, self.key_provider, self.hotkeys = feedback, key_provider or (lambda: None), hotkeys
         self.session_archive_dir = Path(session_archive_dir) if session_archive_dir else None
@@ -164,6 +167,7 @@ class Controller:
                     Path(self.amplitude_path).parent / "indicator_control.json"
                 )
         self.logger = logger or logging.getLogger("vaani")
+        self.local_stt = local_stt if local_stt is not None else LocalDictation.configured(self.logger)
         self.max_duration, self.join_timeout = max_duration, join_timeout
         self.state = AppState.IDLE; self.mode: str | None = None
         self.events: list[ControllerEvent] = []; self._lock = threading.RLock()
@@ -180,7 +184,7 @@ class Controller:
         self._snap_armed_session = False
         self._snap_watcher: Any = None
         # Long dictation: packets transcribed while still recording.
-        self._chunker: ChunkedTranscriber | None = None
+        self._chunker: ChunkedTranscriber | LiveLocalDictation | None = None
         self.handsfree = False
         # Action preview (assistant): card shows heard text + planned action,
         # auto-runs after confirm_seconds unless cancelled. 0 disables.
@@ -244,7 +248,8 @@ class Controller:
                 except Exception:
                     pass
             self._start_amplitude_monitor(self._audio.path)
-            self._start_warmup(token)
+            if not self._local_dictation():
+                self._start_warmup(token)
             self._start_chunker()
             self._feedback("start")
             threading.Thread(target=self._duration_guard, args=(token,), daemon=True).start()
@@ -295,12 +300,22 @@ class Controller:
 
         threading.Thread(target=run, daemon=True, name="vaani-warm").start()
 
+    def _local_dictation(self) -> LocalDictation | None:
+        return self.local_stt if self.mode != "assistant" else None
+
     def _start_chunker(self) -> None:
         self._abort_chunker()
+        path = getattr(self._audio, "path", None)
+        local_stt = self._local_dictation()
+        if local_stt is not None and path is not None:
+            try:
+                self._chunker = local_stt.start(Path(path))
+            except Exception as exc:
+                self.logger.warning("event=local_stt_stream_failed detail=%s", type(exc).__name__)
+            return
         if self.mode == "assistant" or RAW_STT_NO_POSTPROCESS or not chunked_stt_enabled():
             return
         transcribe_h = getattr(self.groq, "transcribe_hinglish", None)
-        path = getattr(self._audio, "path", None)
         if not callable(transcribe_h) or path is None or not Path(path).is_file():
             return
         cancel = self._cancel
@@ -678,8 +693,9 @@ class Controller:
 
     def _process(self, token: int, audio: Any) -> None:
         try:
-            key = self.key_provider()
-            if not key: raise RuntimeError("API key required")
+            local_stt = self._local_dictation()
+            key = "" if local_stt is not None else self.key_provider()
+            if local_stt is None and not key: raise RuntimeError("API key required")
             try:
                 size = Path(audio.path).stat().st_size
             except OSError:
@@ -706,7 +722,7 @@ class Controller:
                     self._emit("cancelled")
                 self._feedback("busy")
                 return
-            if RAW_STT_NO_POSTPROCESS:
+            if RAW_STT_NO_POSTPROCESS and local_stt is None:
                 # One Whisper call only — paste exactly what the model returned.
                 result = self.groq.transcribe(
                     audio.path,
@@ -750,19 +766,19 @@ class Controller:
             transcribe_h = getattr(self.groq, "transcribe_hinglish", None)
             chunked_text = None
             if chunker is not None:
-                if RAW_STT_NO_POSTPROCESS:
-                    chunker.abort()
-                else:
-                    chunked_text = chunker.finish(audio.path)
+                chunked_text = chunker.finish(audio.path)
             if chunked_text:
                 # Packets were transcribed during recording; only the tail waited.
                 from .groq import TranscriptResult
 
-                result = TranscriptResult(chunked_text, "en")
+                result = TranscriptResult(chunked_text, "local" if local_stt is not None else "en")
                 try:
                     Path(audio.path).unlink(missing_ok=True)
                 except OSError:
                     pass
+            elif local_stt is not None:
+                result = local_stt.transcribe(audio.path, cancel=self._cancel)
+                self._discard_audio(audio)
             elif callable(transcribe_h):
                 # Keep the WAV until transcription succeeds; a failure preserves it.
                 kwargs = {"cancel": self._cancel, "delete_audio": False}
@@ -822,7 +838,7 @@ class Controller:
             history_mode = self.mode or "literal"
             answered_via_prefix = False
             prefix, question = normalize_answer_prefix(raw)
-            if prefix:
+            if prefix and local_stt is None:
                 answer = self._answer_fn()
                 if answer is None: raise RuntimeError("answer mode unavailable")
                 final = answer(question, key, cancel=self._cancel).text
@@ -834,9 +850,11 @@ class Controller:
             # Exact-words dictation: never LLM-rewrite the transcript.
             # (Cleanup was translating / paraphrasing Hinglish mixes.)
             if not answered_via_prefix:
-                local = light_local_cleanup(raw)
-                if local:
-                    final = local
+                if local_stt is not None and self.mode == DictationMode.SMART.value:
+                    final = apply_spoken_corrections(raw)
+                cleaned = light_local_cleanup(final)
+                if cleaned:
+                    final = cleaned
                 cleanup_status = "local_only"
             if self._cancel.is_set() or token != self._token: return
             self._deliver_text(

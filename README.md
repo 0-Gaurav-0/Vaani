@@ -12,7 +12,7 @@ Meeting mode currently requires the Linux/X11 runtime.
 ## Current features
 
 - **Hold-to-talk dictation:** hold the ThinkPad TrackPoint middle button to
-  record; release it to transcribe and paste.
+  record. Local mode transcribes while you speak and pastes after release.
 - **Hands-free dictation:** use the Fn latch and middle button to record
   without holding the button. Dictation stops and processes at ten minutes.
 - **Hinglish text:** Groq Whisper supports mixed English and Hindi. Optional
@@ -39,7 +39,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the October 2026 update and
 ## How it works
 
 ```text
-Dictation shortcut → microphone capture → Groq or optional Gemini
+Dictation shortcut → microphone capture → local Shruti, Groq, or Gemini
                                       → text → clipboard + paste
 
 Assistant shortcut → transcription → app/site/media action
@@ -47,7 +47,7 @@ Assistant shortcut → transcription → app/site/media action
                                    → optional Hermes/Codex task
 
 Meeting shortcut → microphone + system capture → saved meeting job
-                                              → background Gemini worker
+                                              → configured meeting worker
                                               → transcript.md
 ```
 
@@ -109,6 +109,7 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `GEMINI_API_KEY` | Gemini dictation and meeting transcription |
 | `VAANI_USE_GEMINI=1` | Enable Gemini dictation; a key alone does not enable it |
 | `VAANI_GEMINI_QUOTA_FALLBACK=1` | Use Gemini for dictation when Groq reaches its quota |
+| `VAANI_DICTATION_STT=local` | Stream regular dictation through the local Shruti model |
 | `VAANI_MEETING_TRANSCRIPTION=cli` | Transcribe meeting audio locally and format with Codex CLI, then Claude Code if needed |
 | `VAANI_MEETING_TRANSCRIPTION=0` | Save meeting audio locally and pause automatic transcription |
 | `VAANI_GEMINI_MODEL` | Dictation model override; default `gemini-2.5-flash` |
@@ -178,6 +179,18 @@ A single R tap during an active meeting does not stop it.
 Releasing the TrackPoint button does not stop a meeting.
 
 ## Dictation and assistant behavior
+
+For offline dictation, install the `dictation-local` extra. Run `cactus fetch`
+to download the runtime. Place the runtime library and
+[`shruti.cact`](https://huggingface.co/udgamlabs/Shruti) in the
+`dictation-models` directory under Vaani's data directory. On Linux the library
+is `libcactus.so`. Set `VAANI_DICTATION_STT=local` and restart Vaani.
+
+Local mode processes one second of microphone audio at a time and finishes the
+remaining audio after release. It keeps audio on the device. Smart dictation
+handles explicit corrections such as “Tuesday, no, Wednesday” before paste.
+Use literal dictation to keep the spoken correction words. Assistant mode
+keeps its configured cloud transcription and routing.
 
 Groq dictation preserves the words and applies light local cleanup. It does
 not use the older smart paraphrase flow. Longer dictations transcribe
@@ -280,11 +293,12 @@ remains until you delete it.
 
 ## Data and privacy
 
-Vaani uses cloud services. It is not an offline transcription tool.
+Vaani supports offline dictation and local meeting transcription. Features
+that use cloud services are listed below.
 
 | Data | Destination or local location |
 |---|---|
-| Dictation audio | Groq, or Google when Gemini dictation is enabled |
+| Dictation audio | Local in Shruti mode, otherwise Groq or Google Gemini |
 | Meeting audio parts | Local in CLI mode, Google Gemini in Gemini mode |
 | Meeting transcript in CLI mode | Codex CLI or Claude Code for text formatting |
 | Assistant text and context | Configured OpenRouter, Hermes, Codex, or computer-use provider |

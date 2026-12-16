@@ -18,6 +18,7 @@ macos = ["sounddevice", "numpy", "soundfile", "pyperclip", "pynput"]
 windows = ["sounddevice", "numpy", "soundfile", "pyperclip", "pynput"]
 linux = ["python-xlib", "jeepney", "numpy", "soundfile", "onnxruntime"]
 meeting-cli = ["faster-whisper==1.2.1", "sherpa-onnx==2.0.4"]
+dictation-local = ["cactus-compute==4.3.1"]
 
 [project.scripts]
 vaani = "vaani.__main__:main"

@@ -38,13 +38,14 @@ SOUNDS = {
     "warn": "/usr/share/sounds/freedesktop/stereo/dialog-information.oga",
 }
 
-CATEGORIES = {"key", "mic", "Groq", "quota", "cleanup", "target", "paste", "shortcut"}
+CATEGORIES = {"key", "mic", "Groq", "quota", "local_stt", "cleanup", "target", "paste", "shortcut"}
 
 _DEFAULT_MESSAGES = {
     "key": "API key required",
     "mic": "Microphone unavailable",
     "Groq": "Transcription unavailable",
     "quota": "Groq quota or rate limit reached",
+    "local_stt": "Local transcription failed. Vaani saved the audio.",
     "cleanup": "Cleanup unavailable",
     "target": "Target changed; text copied only",
     "paste": "Paste unavailable",

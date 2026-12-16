@@ -332,7 +332,7 @@ def _run_x11(settings: Settings) -> int:
             log_path,
             settings.debug,
             session_type,
-            "gemini" if gemini_stt_enabled() else "groq",
+            "local" if controller.local_stt is not None else ("gemini" if gemini_stt_enabled() else "groq"),
         )
         hotkeys.register()
         snap_on = False

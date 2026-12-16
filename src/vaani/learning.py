@@ -120,7 +120,11 @@ def _env_float(name: str, default: float) -> float:
 
 
 def learning_enabled() -> bool:
-    return os.environ.get("VAANI_LEARN", "1").strip().lower() not in {"0", "false", "no", "off"}
+    from .local_dictation import local_dictation_enabled
+
+    return not local_dictation_enabled() and os.environ.get("VAANI_LEARN", "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
 
 
 def _read_json(path: Path, default: Any) -> Any:
