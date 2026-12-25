@@ -57,6 +57,7 @@ from .session_archive import SessionArchive, preserve_recording
 from .stt_chunks import ChunkedTranscriber, chunked_stt_enabled
 from .local_dictation import LocalDictation
 from .spoken_corrections import apply_spoken_corrections
+from .spoken_urls import format_spoken_urls
 from . import vad
 
 JEV_UNAVAILABLE = "Jev is unavailable right now (OpenRouter). Try again in a bit."
@@ -307,9 +308,12 @@ class Controller:
         self._abort_chunker()
         path = getattr(self._audio, "path", None)
         local_stt = self._local_dictation()
+        archive = None
         if local_stt is not None and path is not None:
             try:
-                self._chunker = local_stt.start(Path(path), cancel=self._cancel)
+                if self.session_archive_dir is not None:
+                    archive = SessionArchive(self.session_archive_dir, logger=self.logger)
+                self._chunker = local_stt.start(Path(path), cancel=self._cancel, archive=archive)
             except Exception as exc:
                 self.logger.warning("event=local_stt_stream_failed detail=%s", type(exc).__name__)
             return
@@ -330,7 +334,6 @@ class Controller:
                 return transcribe_h(chunk, key, cancel=cancel, delete_audio=False, context=context).text
             return transcribe_h(chunk, key, cancel=cancel, delete_audio=False).text
 
-        archive = None
         if self.session_archive_dir is not None:
             archive = SessionArchive(self.session_archive_dir, logger=self.logger)
         try:
@@ -776,6 +779,11 @@ class Controller:
                     Path(audio.path).unlink(missing_ok=True)
                 except OSError:
                     pass
+            elif getattr(chunker, "heard_no_words", False):
+                from .groq import TranscriptResult
+
+                result = TranscriptResult("", "local")
+                self._discard_audio(audio)
             elif local_stt is not None:
                 result = local_stt.transcribe(audio.path, cancel=self._cancel)
                 self._discard_audio(audio)
@@ -851,7 +859,7 @@ class Controller:
             # (Cleanup was translating / paraphrasing Hinglish mixes.)
             if not answered_via_prefix:
                 if local_stt is not None and self.mode == DictationMode.SMART.value:
-                    final = apply_spoken_corrections(raw)
+                    final = format_spoken_urls(apply_spoken_corrections(raw))
                 cleaned = light_local_cleanup(final)
                 if cleaned:
                     final = cleaned

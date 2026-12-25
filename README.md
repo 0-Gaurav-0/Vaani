@@ -39,7 +39,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the October 2026 update and
 ## How it works
 
 ```text
-Dictation shortcut → microphone capture → local Shruti, Groq, or Gemini
+Dictation shortcut → microphone capture → local models, Groq, or Gemini
                                       → text → clipboard + paste
 
 Assistant shortcut → transcription → app/site/media action
@@ -109,7 +109,8 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `GEMINI_API_KEY` | Gemini dictation and meeting transcription |
 | `VAANI_USE_GEMINI=1` | Enable Gemini dictation; a key alone does not enable it |
 | `VAANI_GEMINI_QUOTA_FALLBACK=1` | Use Gemini for dictation when Groq reaches its quota |
-| `VAANI_DICTATION_STT=local` | Transcribe regular dictation in the background with the local Shruti model |
+| `VAANI_DICTATION_STT=local` | Transcribe regular dictation in the background with local models |
+| `VAANI_LOCAL_MODEL=shruti` | Use only Shruti for local dictation, even if Parakeet is installed |
 | `VAANI_MEETING_TRANSCRIPTION=cli` | Transcribe meeting audio locally and format with Codex CLI, then Claude Code if needed |
 | `VAANI_MEETING_TRANSCRIPTION=0` | Save meeting audio locally and pause automatic transcription |
 | `VAANI_GEMINI_MODEL` | Dictation model override; default `gemini-2.5-flash` |
@@ -185,6 +186,21 @@ to download the runtime. Place the runtime library and
 [`shruti.cact`](https://huggingface.co/udgamlabs/Shruti) in the
 `dictation-models` directory under Vaani's data directory. On Linux the library
 is `libcactus.so`. Set `VAANI_DICTATION_STT=local` and restart Vaani.
+
+For better English, also add Parakeet and Swift. Vaani then uses Shruti only if
+Parakeet is missing or fails.
+
+| Directory in `dictation-models` | Files | Source |
+|---|---|---|
+| `parakeet` | `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt` | [Parakeet TDT 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) ONNX export (CC-BY-4.0) |
+| `parakeet` | `language.npz` | English/Hinglish classifier, trained locally; not distributed |
+| `swift` | CTranslate2 model files | [Whisper Hindi2Hinglish Swift](https://huggingface.co/MSpider3/whisper-hindi2hinglish-swift-ct2) (Apache-2.0) |
+
+Parakeet writes English and decides the language of each packet. Swift writes
+Hinglish in Roman letters. It loads at the first Hinglish packet and is released
+at the start of the next dictation after 15 idle minutes. Smart dictation also writes spoken
+addresses: “sales handy dot com slash pricing” becomes `saleshandy.com/pricing`.
+Local dictation audio and text stay in `sessions/` for 48 hours.
 
 Local mode transcribes short packets at natural pauses or after eight seconds
 of continuous speech. It finishes the remaining audio after release and keeps
@@ -299,7 +315,7 @@ that use cloud services are listed below.
 
 | Data | Destination or local location |
 |---|---|
-| Dictation audio | Local in Shruti mode, otherwise Groq or Google Gemini |
+| Dictation audio | Local in local mode, otherwise Groq or Google Gemini |
 | Meeting audio parts | Local in CLI mode, Google Gemini in Gemini mode |
 | Meeting transcript in CLI mode | Codex CLI or Claude Code for text formatting |
 | Assistant text and context | Configured OpenRouter, Hermes, Codex, or computer-use provider |

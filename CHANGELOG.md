@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-26 local Parakeet dictation
+
+Measured on 53 archived English dictations (5,838 words, Groq text as reference).
+
+### Added
+
+- Parakeet TDT 110M writes local English dictation: 11.8% word error rate,
+  against 32.6% with Shruti. It hears three seconds before each packet.
+- The language of each packet comes from Parakeet's own output, so there is no
+  separate language model. Whisper Swift writes Hinglish.
+- A pause of 0.25 seconds starts transcription early, so release often has
+  nothing left to do.
+- Spoken web and email addresses are written as addresses.
+- Local dictation keeps audio and text for 48 hours, like cloud dictation.
+
+### Changed
+
+- Shruti is now the fallback. `VAANI_LOCAL_MODEL=shruti` restores it.
+- A recording without words pastes nothing. The fallback model invented a word.
+
 ## 2026-12-25 TrackPoint driver reload
 
 ### Fixed
