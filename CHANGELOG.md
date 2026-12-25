@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25 TrackPoint driver reload
+
+### Fixed
+
+- Middle button stopped working after the TrackPoint driver was reloaded. The
+  recreated device got a new X id and default button scrolling, but Vaani read
+  both only at startup. It now looks the TrackPoint up again on device changes.
+
 ## 2026-11-10 dictation speed and accuracy
 
 Root causes came from the 48-hour chunk archive, logs, and history.
