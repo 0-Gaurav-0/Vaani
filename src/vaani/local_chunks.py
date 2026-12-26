@@ -3,9 +3,12 @@
 Cuts are the ones :class:`~vaani.stt_chunks.ChunkedTranscriber` makes. The
 differences are what one local model allows:
 
-* Each packet is decoded with the last ``CONTEXT_S`` of speech before it, and
-  the repeated words are dropped by token time. Without that, short packets
-  raised the word error rate from 12.0% to 14.5%.
+* Each packet is decoded with the last ``CONTEXT_S`` of speech before it.
+  Without that, short packets raised the word error rate from 12.0% to 14.5%.
+* Two packets are joined at a word both heard at the same moment. The end of a
+  packet comes from the next one, which also hears what follows. A packet
+  heard alone ends in a full stop at every thinking pause, and a cut inside
+  "complete" gave "come te".
 * The language comes from Parakeet's own output. A clear score decides alone;
   a doubtful one is averaged with the two packets before it.
 * After ``SPECULATE_S`` of pause the open packet is transcribed at once. If no
@@ -18,7 +21,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -42,6 +45,10 @@ SPECULATE_S = 0.25
 MAX_UNHEARD_SPEECH_S = 0.1  # speech a reused early result may lack
 CLEAR_SCORE = 0.5
 CLEAR_HINGLISH_RUN = -0.3
+# With no earlier packet a doubtful clip is probably English: on 2.2 s clips
+# this took English errors from 22 to 8 of 179, Hinglish from 1 to 2 of 89.
+FIRST_HINGLISH_SCORE = -0.2
+SAME_WORD_S = 0.35  # how far apart two packets may place one word
 
 
 @dataclass
@@ -50,6 +57,8 @@ class _Heard:
     audio: np.ndarray | None = None  # speech only; None when there was none
     score: float = 0.0
     hinglish: bool = False
+    # English words by start time in ``audio``; context words are negative.
+    words: list[tuple[float, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -73,6 +82,48 @@ def join_pieces(texts: list[str]) -> str:
         if text:
             joined += (" " if joined else "") + text
     return joined
+
+
+def _bare(word: str) -> str:
+    return re.sub(r"[^\w']", "", word).casefold()
+
+
+def _splice(
+    before: list[tuple[float, str]], after: list[tuple[float, str]], edge: float
+) -> list[tuple[float, str]]:
+    """Continue ``before`` with ``after`` from the last word that both heard."""
+    for i in range(len(before) - 1, max(-1, len(before) - 9), -1):
+        at, word = before[i]
+        same = [
+            j for j, (t, w) in enumerate(after)
+            if _bare(w) and _bare(w) == _bare(word) and abs(t - at) < SAME_WORD_S
+        ]
+        if same:
+            before, after = before[:i], after[min(same, key=lambda j: abs(after[j][0] - at)) :]
+            break
+    else:
+        after = [w for w in after if w[0] >= edge - 0.05]
+    if before and after and before[-1][1][-1:] in {".", "?", "!"}:
+        at, word = after[0]
+        after = [(at, word[:1].upper() + word[1:]), *after[1:]]
+    return before + after
+
+
+def join_heard(heard: list[_Heard]) -> str:
+    texts: list[str] = []
+    run: list[tuple[float, str]] = []  # English words since the last Hinglish packet
+    edge = 0.0  # start of the packet, in seconds of speech
+    for packet in heard:
+        if packet.audio is None:
+            continue
+        if packet.hinglish:
+            texts += [" ".join(w for _, w in run), packet.text]
+            run = []
+        else:
+            words = [(edge + at, w) for at, w in packet.words]
+            run = _splice(run, words, edge) if run else [w for w in words if w[0] >= edge - 0.05]
+        edge += len(packet.audio) / RATE
+    return join_pieces([*texts, " ".join(w for _, w in run)])
 
 
 class LocalChunker(ChunkedTranscriber):
@@ -149,7 +200,7 @@ class LocalChunker(ChunkedTranscriber):
             raise RuntimeError("cancelled")
         if self._stop.is_set() and len(past) == 2 and sum(past) / 2 < CLEAR_HINGLISH_RUN:
             # The user is waiting and the language is settled: skip the check.
-            score, hinglish, text = past[0], True, ""
+            score, hinglish, text, words = past[0], True, "", []
         else:
             context = context[-int(CONTEXT_S * RATE) :]
             offset = len(context) / RATE
@@ -157,7 +208,9 @@ class LocalChunker(ChunkedTranscriber):
             decoded = model.decode(np.concatenate([context, audio]))
             score = model.english_score(decoded, offset)
             decisive = score if abs(score) > CLEAR_SCORE else sum([score, *past]) / (1 + len(past))
-            hinglish, text = decisive < 0, decoded.text(offset)
+            hinglish = decisive < (0 if past else FIRST_HINGLISH_SCORE)
+            text = decoded.text(offset)
+            words = [(at - offset, word) for at, word in decoded.words()]
         if hinglish:
             text = self._hinglish(audio)
         self._logger.info(
@@ -165,7 +218,7 @@ class LocalChunker(ChunkedTranscriber):
             piece.start * FRAME_S, piece.end * FRAME_S, "hinglish" if hinglish else "en",
             score, len(text), time.monotonic() - started,
         )
-        return _Heard(text, audio, score, hinglish)
+        return _Heard(text, audio, score, hinglish, words)
 
     # ---- cutting -----------------------------------------------------------
 
@@ -217,7 +270,7 @@ class LocalChunker(ChunkedTranscriber):
             return None
         finally:
             self._shutdown()
-        joined = join_pieces([h.text for h in heard])
+        joined = join_heard(heard)
         self.heard_no_words = not joined
         self._logger.info(
             "event=stt_chunks_joined chunks=%s tail_ready=%s hinglish=%s chars=%s",

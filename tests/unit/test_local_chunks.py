@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from vaani import parakeet
-from vaani.local_chunks import LocalChunker, join_pieces
+from vaani.local_chunks import LocalChunker, _Heard, join_heard, join_pieces
 from vaani.local_dictation import PARAKEET_FILES, LocalDictation
 from vaani.parakeet import Decoded
 from vaani.session_archive import SessionArchive
@@ -49,14 +49,10 @@ class Model:
 
     def decode(self, audio):
         self.calls.append(audio)
-        return Decoded([f"\u2581old{len(self.calls)}", f"\u2581w{len(self.calls)}"], [-0.1, -0.1],
-                       [0.0, 0.0], np.zeros((1, 1)))
+        return Decoded([f"\u2581w{len(self.calls)}"], [-0.1], [len(audio) / parakeet.RATE - 0.1], np.zeros((1, 1)))
 
     def english_score(self, decoded, start_s=0.0):
         self.offset = start_s
-        decoded.times[1] = start_s
-        if start_s == 0:
-            decoded.times[0] = -1.0
         return self.scores.pop(0) if self.scores else 1.0
 
 
@@ -117,6 +113,11 @@ def test_doubtful_score_follows_the_packets_before_it(make):
     assert "haan" not in chunker.finish()
 
 
+def test_doubtful_first_packet_is_english(make):
+    chunker, _ = make(speech(2), scores=[-0.1])
+    assert chunker.finish() == "w1"
+
+
 def test_clear_score_switches_language_at_once(make):
     chunker, _ = make(speech(15), scores=[0.9, 0.8, -0.9])
     cut(chunker, 5, 10)
@@ -161,6 +162,73 @@ def test_audio_and_text_are_archived(make, tmp_path):
             thread.join(5)
     assert (archive.directory / "transcript.txt").read_text() == "[000] w1\n[001] w2\n"
     assert len(list(archive.directory.glob("chunk-*"))) == 2
+
+
+def english(seconds, *words):
+    return _Heard("", np.zeros(int(seconds * parakeet.RATE)), words=list(words))
+
+
+def test_word_cut_in_half_is_taken_from_the_next_packet():
+    assert join_heard([
+        english(5, (4.0, "give"), (4.4, "a"), (4.8, "come")),
+        english(3, (-1.0, "give"), (-0.55, "a"), (-0.2, "complete"), (0.5, "text.")),
+    ]) == "give a complete text."
+
+
+def test_full_stop_at_a_thinking_pause_is_dropped():
+    assert join_heard([
+        english(5, (3.0, "after"), (3.4, "you"), (3.8, "fixed.")),
+        english(3, (-1.6, "you"), (-1.2, "fixed"), (0.3, "the"), (0.6, "bug.")),
+    ]) == "after you fixed the bug."
+
+
+def test_same_word_at_another_time_is_not_a_join():
+    assert join_heard([
+        english(5, (1.0, "the"), (4.0, "cat")),
+        english(3, (0.4, "the"), (0.8, "dog")),
+    ]) == "the cat the dog"
+
+
+def test_sentence_after_a_join_starts_with_a_capital():
+    assert join_heard([
+        english(5, (4.0, "done."), (4.5, "not")),
+        english(3, (-0.5, "not"), (0.4, "that")),
+    ]) == "done. Not that"
+
+
+def test_hinglish_between_english_packets_keeps_all_words():
+    assert join_heard([
+        english(5, (4.0, "okay")),
+        _Heard("haan bhai", np.zeros(3 * parakeet.RATE), hinglish=True),
+        english(3, (-1.0, "hum"), (0.2, "thanks")),
+    ]) == "okay haan bhai thanks"
+
+
+def test_swift_loads_while_the_user_talks_and_is_released_when_idle(tmp_path, monkeypatch):
+    import types
+
+    install(tmp_path)
+    (tmp_path / "swift").mkdir()
+    (tmp_path / "swift/model.bin").write_bytes(b"x")
+    loaded = threading.Event()
+    module = types.ModuleType("vaani.swift")
+    module.Swift = lambda directory: loaded.set() or object()
+    monkeypatch.setitem(__import__("sys").modules, "vaani.swift", module)
+    engine = LocalDictation(tmp_path, LOG)
+    engine._parakeet = Model()
+    chunker = engine.start(tmp_path / "recording.wav", cancel=threading.Event())
+    try:
+        assert loaded.wait(5)
+    finally:
+        chunker.abort()
+        engine._swift_timer.cancel()
+    with engine._swift_lock:
+        assert engine._swift is not None
+    engine._release_idle_swift()
+    assert engine._swift is not None
+    engine._swift_used -= 3600
+    engine._release_idle_swift()
+    assert engine._swift is None
 
 
 @pytest.mark.parametrize(("texts", "joined"), [

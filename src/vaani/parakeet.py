@@ -102,6 +102,16 @@ class Decoded:
     times: list[float]  # seconds from the start of the audio
     encoded: np.ndarray  # (channels, encoder frames)
 
+    def words(self) -> list[tuple[float, str]]:
+        """(start time, word); punctuation belongs to the word before it."""
+        words: list[tuple[float, str]] = []
+        for token, at in zip(self.tokens, self.times):
+            if token.startswith("\u2581") or not words:
+                words.append((at, token.lstrip("\u2581")))
+            else:
+                words[-1] = (words[-1][0], words[-1][1] + token)
+        return words
+
     def text(self, start_s: float = 0.0) -> str:
         """Text of the tokens spoken from ``start_s`` on."""
         kept = (t for t, at in zip(self.tokens, self.times) if at >= start_s - 0.05)

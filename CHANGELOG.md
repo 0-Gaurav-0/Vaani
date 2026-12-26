@@ -17,6 +17,12 @@ Measured on 53 archived English dictations (5,838 words, Groq text as reference)
 
 ### Changed
 
+- Thinking pauses no longer add a full stop at each cut, and a cut inside a word
+  no longer splits it ("come te" for "complete"). Packets are joined at a word
+  both heard. On 37 older dictations wrong full stops fell from 156 to 85, with
+  the same word error rate.
+- The Hinglish model loads while the user talks. A single doubtful short clip
+  counts as English.
 - Shruti is now the fallback. `VAANI_LOCAL_MODEL=shruti` restores it.
 - Very short Hinglish clips no longer come back as "BBBB" or as a repeated
   sentence.

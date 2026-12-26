@@ -207,8 +207,8 @@ The Hinglish model avoids or blanks some words. To keep words that you say, add
 expression for a blanked word to the full word. Restart Vaani after a change.
 
 Parakeet writes English and decides the language of each packet. Swift writes
-Hinglish in Roman letters. It loads at the first Hinglish packet and is released
-at the start of the next dictation after 15 idle minutes. Smart dictation also writes spoken
+Hinglish in Roman letters. It loads when a dictation starts and is released after
+15 idle minutes. Smart dictation also writes spoken
 addresses: “sales handy dot com slash pricing” becomes `saleshandy.com/pricing`.
 Local dictation audio and text stay in `sessions/` for 48 hours.
 

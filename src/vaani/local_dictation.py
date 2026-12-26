@@ -26,8 +26,9 @@ if TYPE_CHECKING:
     import numpy as np
 
     from .parakeet import Parakeet
+    from .swift import Swift
 
-# Swift holds about 200 MB and few dictations are Hinglish.
+# Swift holds about 200 MB; give it back when the user stops dictating.
 SWIFT_IDLE_S = 15 * 60
 PARAKEET_FILES = ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt", "language.npz")
 
@@ -50,6 +51,7 @@ class LocalDictation:
         )
         self._swift = None
         self._swift_used = 0.0
+        self._swift_timer: threading.Timer | None = None
         self._swift_lock = threading.Lock()  # loading Swift must not hold up English
 
     @classmethod
@@ -98,28 +100,51 @@ class LocalDictation:
                 self.logger.info("event=local_stt_ready model=parakeet")
             return self._parakeet
 
-    def _write_hinglish(self, audio: np.ndarray) -> str:
+    def _load_swift(self) -> Swift | None:
         directory = self.model_dir / "swift"
         if not (directory / "model.bin").is_file():
-            text = self._load().transcribe(audio, language="hi").get("text", "")
-            return romanize_devanagari(text).strip()
+            return None
         with self._swift_lock:
+            self._swift_used = time.monotonic()
             if self._swift is None:
                 from .swift import Swift
 
-                started = time.monotonic()
                 self._swift = Swift(directory)
-                self.logger.info("event=local_stt_ready model=swift elapsed=%.2f", time.monotonic() - started)
-            swift = self._swift
-            self._swift_used = time.monotonic()
-        return romanize_devanagari(swift.transcribe(audio)).strip()
+                self.logger.info(
+                    "event=local_stt_ready model=swift elapsed=%.2f", time.monotonic() - self._swift_used
+                )
+            return self._swift
+
+    def _preload_swift(self) -> None:
+        try:
+            self._load_swift()
+        except Exception as exc:
+            self.logger.warning("event=local_stt_load_failed model=swift detail=%s", type(exc).__name__)
+
+    def _write_hinglish(self, audio: np.ndarray) -> str:
+        swift = self._load_swift()
+        if swift is None:
+            text = self._load().transcribe(audio, language="hi").get("text", "")
+        else:
+            text = swift.transcribe(audio)
+        return romanize_devanagari(text).strip()
+
+    def _release_idle_swift(self) -> None:
+        with self._swift_lock:
+            if time.monotonic() - self._swift_used >= SWIFT_IDLE_S:
+                self._swift = None
 
     def start(
         self, path: Path, *, cancel: threading.Event, archive: SessionArchive | None = None
     ) -> ChunkedTranscriber:
-        if self._swift is not None and time.monotonic() - self._swift_used > SWIFT_IDLE_S:
-            self._swift = None
         if self._use_parakeet:
+            # Load while the user talks: after release it took 1.1 s.
+            threading.Thread(target=self._preload_swift, name="vaani-swift-preload", daemon=True).start()
+            if self._swift_timer is not None:
+                self._swift_timer.cancel()
+            self._swift_timer = threading.Timer(SWIFT_IDLE_S + 1, self._release_idle_swift)
+            self._swift_timer.daemon = True
+            self._swift_timer.start()
             from .local_chunks import LocalChunker
 
             return LocalChunker(
