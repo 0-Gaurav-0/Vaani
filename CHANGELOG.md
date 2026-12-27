@@ -18,6 +18,10 @@ Measured on 53 archived English dictations (5,838 words, Groq text as reference)
 ### Changed
 
 - Shruti is now the fallback. `VAANI_LOCAL_MODEL=shruti` restores it.
+- Very short Hinglish clips no longer come back as "BBBB" or as a repeated
+  sentence.
+- An optional local file, `swift/words.json`, lists words that the Hinglish
+  model avoids or blanks, so that dictation keeps them.
 - A recording without words pastes nothing. The fallback model invented a word.
 
 ## 2026-12-25 TrackPoint driver reload

@@ -196,6 +196,16 @@ Parakeet is missing or fails.
 | `parakeet` | `language.npz` | English/Hinglish classifier, trained locally; not distributed |
 | `swift` | CTranslate2 model files | [Whisper Hindi2Hinglish Swift](https://huggingface.co/MSpider3/whisper-hindi2hinglish-swift-ct2) (Apache-2.0) |
 
+The Hinglish model avoids or blanks some words. To keep words that you say, add
+`swift/words.json`. It stays on your computer:
+
+```json
+{"prompt": "Darn it, yaar.", "restore": {"\\bdrn\\b": "darn"}}
+```
+
+`prompt` is sample text that contains the words. `restore` maps a regular
+expression for a blanked word to the full word. Restart Vaani after a change.
+
 Parakeet writes English and decides the language of each packet. Swift writes
 Hinglish in Roman letters. It loads at the first Hinglish packet and is released
 at the start of the next dictation after 15 idle minutes. Smart dictation also writes spoken
