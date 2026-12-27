@@ -10,6 +10,8 @@ jeepney
 # Post-record FLAC upload compression (libsndfile via soundfile).
 numpy
 soundfile
+# Speech detection (Silero VAD model in src/vaani/models) for dictation packets.
+onnxruntime
 pytest
 #
 # macOS (Darwin): do not install python-xlib. Use the packaging extra instead:

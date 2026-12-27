@@ -14,7 +14,9 @@ def _run(tmp_path, transcribe):
     pcm = _tone(1.2) + _silence(0.6) + _tone(1.2) + _silence(0.6) + _tone(0.8)
     path = _wav(tmp_path / "rec.wav", pcm)
     archive = SessionArchive(tmp_path / "sessions")
-    c = ChunkedTranscriber(path, transcribe, min_chunk_s=1.0, max_chunk_s=30, poll_s=0.01, archive=archive).start()
+    c = ChunkedTranscriber(
+        path, transcribe, min_chunk_s=1.0, max_chunk_s=30, overlap_s=0, poll_s=0.01, archive=archive
+    ).start()
     deadline = time.monotonic() + 3
     while c.chunks < 2 and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -65,7 +67,10 @@ def test_audio_is_on_disk_before_upload_starts(tmp_path):
         return "x"
 
     _run(tmp_path, transcribe)
-    assert seen[0] == ["chunk-000.flac"]
+    # Packets upload in parallel; each one archives before its own upload, so
+    # the k-th upload always finds at least k archived packets.
+    assert seen and all(len(names) >= k for k, names in enumerate(seen, start=1))
+    assert "chunk-000.flac" in seen[-1]
 
 
 def test_crashed_recording_is_recovered_as_flac_not_swept(tmp_path):

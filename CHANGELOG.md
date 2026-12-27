@@ -1,5 +1,83 @@
 # Changelog
 
+## 2026-12-26 local Parakeet dictation
+
+Measured on 53 archived English dictations (5,838 words, Groq text as reference).
+
+### Added
+
+- Parakeet TDT 110M writes local English dictation: 11.8% word error rate,
+  against 32.6% with Shruti. It hears three seconds before each packet.
+- The language of each packet comes from Parakeet's own output, so there is no
+  separate language model. Whisper Swift writes Hinglish.
+- A pause of 0.25 seconds starts transcription early, so release often has
+  nothing left to do.
+- Spoken web and email addresses are written as addresses.
+- Local dictation keeps audio and text for 48 hours, like cloud dictation.
+
+### Changed
+
+- Thinking pauses no longer add a full stop at each cut, and a cut inside a word
+  no longer splits it ("come te" for "complete"). Packets are joined at a word
+  both heard. On 37 older dictations wrong full stops fell from 156 to 85, with
+  the same word error rate.
+- The Hinglish model loads while the user talks. A single doubtful short clip
+  counts as English.
+- Shruti is now the fallback. `VAANI_LOCAL_MODEL=shruti` restores it.
+- Very short Hinglish clips no longer come back as "BBBB" or as a repeated
+  sentence.
+- An optional local file, `swift/words.json`, lists words that the Hinglish
+  model avoids or blanks, so that dictation keeps them.
+- A recording without words pastes nothing. The fallback model invented a word.
+
+## 2026-12-25 TrackPoint driver reload
+
+### Fixed
+
+- Middle button stopped working after the TrackPoint driver was reloaded. The
+  recreated device got a new X id and default button scrolling, but Vaani read
+  both only at startup. It now looks the TrackPoint up again on device changes.
+
+## 2026-11-10 dictation speed and accuracy
+
+Root causes came from the 48-hour chunk archive, logs, and history.
+
+### Fixed
+
+- Lost last words. The silence trim used three times the clip's noise
+  floor; on this microphone that cut soft trailing speech. Speech detection
+  now uses Silero VAD and keeps soft word endings.
+- Invented words during pauses. Packets with no speech were sent to Whisper,
+  which returned text such as "Undertekster av Amara.org-gemenskapen",
+  "Takk for ating med", or the Hindi prompt ("bhej doonga, phir dashboard
+  check kar dena"). These packets are no longer sent. English that Whisper
+  labels as another language is kept without the Hindi retry. Known
+  subtitle credits and repetition loops are removed.
+- Slow transcription. Upload size dominated latency on this connection.
+  Uploads use Opus instead of FLAC and drop long pauses. Packets are cut
+  from 10 seconds instead of 20. A pause starts an early transcription, and
+  a slow or rate-limited request also asks the backup model.
+- Hindi and misdetected English. Whisper labelled accented English as Hindi or
+  Marathi and pasted a Hindi translation; real Hindi came out garbled. Packets
+  that Whisper does not label English now go to Gemini 2.5 Flash.
+- No loud chime when dictation stops.
+- Missing final words such as "or not?": a short last packet is sent with
+  six seconds of the audio before it, and repeated words are removed.
+- Learning while idle: Claude Code or Codex reviews recent transcripts;
+  confirmed fixes for misheard names apply to later dictations.
+- Accidental cancel. Esc must be pressed twice within 0.6 seconds.
+- Pill buttons that did not respond. The pill could sit over the GNOME top
+  bar, where GNOME Shell receives the clicks. The pill now stays inside the
+  work area. A press on a button needs more movement to become a drag.
+- Meeting transcripts with Hindi speech. Gemini word offsets are UTF-8 byte
+  offsets; the code read them as character offsets, which moved text to
+  the wrong speaker and dropped turns. Existing transcripts were rebuilt
+  from the saved responses; the old files are kept as
+  `transcript.pre-2026-11-10.md`.
+- Meeting retries after a Gemini 429 now wake when the server allows,
+  instead of after up to 30 minutes. The audio sweep keeps the saved
+  Gemini responses.
+
 ## 2026-10-26 repository update
 
 This update publishes the local changes made after the October 8 snapshot.

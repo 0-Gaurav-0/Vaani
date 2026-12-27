@@ -17,6 +17,8 @@ TRANSCRIBED = "transcribed"
 WRITTEN = "written"
 FAILED = "failed"
 STATES = (RECORDING, RECORDED, PREPARED, TRANSCRIBED, WRITTEN)
+TERMINAL = (RECORDING, WRITTEN, FAILED)  # not waiting for a worker
+ERROR_HISTORY = 20
 
 
 @dataclass
@@ -28,11 +30,14 @@ class MeetingJob:
     output: str = "speaker"  # "speaker" (mic only) or "headphones" (mix both)
     pids: list[int] = field(default_factory=list)
     parts: list[dict] = field(default_factory=list)
-    error: str = ""
+    error: str = ""  # current error; cleared when the job advances
     retry_after: float = 0.0
-    attempts: int = 0
+    attempts: int = 0  # real failures only; quota pauses never count toward FAILED
     paused_total: float = 0.0  # seconds paused so far (not recorded)
     paused_since: float = 0.0  # epoch while paused, else 0
+    quota_streak: int = 0  # quota pauses in a row without progress (0 = not quota-paused)
+    transcription_backend: str = ""
+    errors: list[dict] = field(default_factory=list)  # last ERROR_HISTORY errors, kept on advance
 
     @property
     def path(self) -> Path:
@@ -60,15 +65,36 @@ class MeetingJob:
             setattr(self, key, value)
         self.save()
 
-    def fail(self, error: str, *, retry_after: float = 0.0) -> None:
-        """Record an error without losing progress; ``retry_after`` = epoch seconds."""
+    def fail(self, error: str, *, retry_after: float = 0.0, attempt: bool = True) -> None:
+        """Record an error without losing progress; ``retry_after`` = epoch seconds.
+
+        ``attempt=False`` (quota pauses) leaves ``attempts`` alone, so a busy
+        free tier can never push a job to FAILED. Every error is also kept in
+        ``errors``, which survives ``advance``.
+        """
         self.error = error
         self.retry_after = retry_after
-        self.attempts += 1
+        if attempt:
+            self.attempts += 1
+        self.errors = [*self.errors, {"at": round(time.time(), 1), "error": error[:500]}][-ERROR_HISTORY:]
         self.save()
 
     def due(self, now: float | None = None) -> bool:
-        return self.state not in (RECORDING, WRITTEN, FAILED) and (now or time.time()) >= self.retry_after
+        now = time.time() if now is None else now
+        return self.state not in TERMINAL and now >= self.retry_after
+
+
+def next_retry_at(jobs: list[MeetingJob], now: float, *, quota_only: bool = False) -> float | None:
+    """Earliest future ``retry_after`` among jobs still waiting for a worker.
+
+    ``quota_only`` limits it to jobs paused by a quota 429 (not error backoff).
+    """
+    times = [
+        job.retry_after
+        for job in jobs
+        if job.state not in TERMINAL and job.retry_after > now and (job.quota_streak > 0 or not quota_only)
+    ]
+    return min(times) if times else None
 
 
 def find_jobs(root: Path) -> list[MeetingJob]:

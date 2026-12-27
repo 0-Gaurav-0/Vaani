@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import math
 import os
 import re
 import threading
@@ -106,6 +107,61 @@ _JUNK_ONLY_RE = re.compile(
     rf"(?:[\s,.!?]+(?:{_OUTRO}|english|hinglish))*[.!?…]*$",
     re.IGNORECASE,
 )
+# Subtitle credits / outros Whisper learned from foreign-language captions.
+# Pasted for real (2026-11): "Undertekster av Amara.org-gemenskapen" (9x),
+# "Takk for ating med" (2x). Matches are bounded (a credit word plus at most
+# a few words) so real speech next to the junk survives.
+_CREDIT_WORD = (
+    r"(?:undertekst(?:er|ing)?|untertitel(?:ung)?|sous-titr\w*|sottotitol\w*|"
+    r"subt[ií]tul\w*|ondertitel\w*|субтитр\w*)"
+)
+_FOREIGN_CREDIT_RE = re.compile(
+    r"(?:"
+    rf"\b{_CREDIT_WORD}(?:[\s:,]+[^\s.!?]+){{0,4}}?[\s:,]+[^\s.!?]*amara\.org[^\s.!?]*"
+    rf"|\b{_CREDIT_WORD}(?:[\s:,]+[^\s.!?]+){{0,4}}"
+    r"|[^\s.!?]*amara\.org[^\s.!?]*"
+    r"|\btakk\s+for\s+(?:at\s+du\s+s[åa]\s+p[åa]|ating\s+med|watching)\b"
+    r"|\btack\s+f[öo]r\s+att\s+du\s+tittade\b"
+    r"|\bdanke\s+f[üu]rs\s+zuschauen\b"
+    r"|\bmerci\s+d'avoir\s+regard[ée]\b"
+    r"|продолжение\s+следует|ご視聴ありがとうございました"
+    r")[.!?…]*",
+    re.IGNORECASE,
+)
+
+
+def collapse_repeats(text: str, *, min_n: int = 2, max_n: int = 8, min_repeats: int = 3) -> str:
+    """Collapse a phrase repeated back-to-back ``min_repeats``+ times to one copy.
+
+    Whisper decoding loops ("and they won't and they won't and they won't").
+    Single repeated words ("no no no") are left alone.
+    """
+    words = (text or "").split()
+    if len(words) < min_n * min_repeats:
+        return text
+    norm = [re.sub(r"[^\w']", "", w).casefold() for w in words]
+    i = 0
+    out: list[str] = []
+    while i < len(words):
+        collapsed = False
+        for n in range(max_n, min_n - 1, -1):
+            if i + n * min_repeats > len(words):
+                continue
+            unit = norm[i : i + n]
+            if not any(unit):
+                continue
+            reps = 1
+            while i + (reps + 1) * n <= len(words) and norm[i + reps * n : i + (reps + 1) * n] == unit:
+                reps += 1
+            if reps >= min_repeats:
+                out.extend(words[i : i + n])
+                i += reps * n
+                collapsed = True
+                break
+        if not collapsed:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
 
 
 def guard_transcription(text: str, prompt: str | None = None) -> str | None:
@@ -113,7 +169,9 @@ def guard_transcription(text: str, prompt: str | None = None) -> str | None:
     raw = (text or "").strip()
     if not raw:
         return None
-    if _JUNK_ONLY_RE.fullmatch(raw):
+    raw = " ".join(_FOREIGN_CREDIT_RE.sub(" ", raw).split())
+    raw = collapse_repeats(raw)
+    if not raw or _JUNK_ONLY_RE.fullmatch(raw):
         return None
     prompt_text = TRANSCRIPTION_PROMPT if prompt is None else prompt
     cleaned = raw
@@ -143,7 +201,7 @@ def guard_transcription(text: str, prompt: str | None = None) -> str | None:
 # {"sales handy": "Saleshandy", "jev": "Jev"} (keys matched case-insensitively,
 # on word boundaries).
 DEFAULT_VOCAB = {"sales handy": "Saleshandy", "sales handi": "Saleshandy"}
-_VOCAB_CACHE: tuple[float, list[tuple[re.Pattern, str]]] | None = None
+_VOCAB_CACHE: tuple[tuple, list[tuple[re.Pattern, str]]] | None = None
 
 
 def _vocab_rules() -> list[tuple[re.Pattern, str]]:
@@ -152,25 +210,37 @@ def _vocab_rules() -> list[tuple[re.Pattern, str]]:
     import json as _json
 
     path = _Path(os.environ.get("XDG_CONFIG_HOME") or _Path.home() / ".config") / "vaani" / "vocab.json"
+    from .learning import learned_mapping, learned_vocab_path
+
+    learned_path = learned_vocab_path()
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0.0
-    if _VOCAB_CACHE is not None and _VOCAB_CACHE[0] == mtime:
+    try:
+        learned_mtime = learned_path.stat().st_mtime
+    except OSError:
+        learned_mtime = 0.0
+    cache_key = (str(path), mtime, str(learned_path), learned_mtime)
+    if _VOCAB_CACHE is not None and _VOCAB_CACHE[0] == cache_key:
         return _VOCAB_CACHE[1]
-    vocab = dict(DEFAULT_VOCAB)
+    # Keys match case-insensitively, so later sources override by casefold:
+    # built-in < learned while idle (vaani.learning) < the user's own file.
+    vocab: dict[str, tuple[str, str]] = {k.casefold(): (k, v) for k, v in DEFAULT_VOCAB.items()}
+    if learned_mtime:
+        vocab.update({k.casefold(): (k, v) for k, v in learned_mapping().items()})
     if mtime:
         try:
             extra = _json.loads(path.read_text(encoding="utf-8"))
             if isinstance(extra, dict):
-                vocab.update({str(k): str(v) for k, v in extra.items() if str(k).strip()})
+                vocab.update({str(k).casefold(): (str(k), str(v)) for k, v in extra.items() if str(k).strip()})
         except (OSError, ValueError):
             pass
     rules = [
         (re.compile(r"(?<![\w])" + re.escape(k) + r"(?![\w])", re.IGNORECASE), v)
-        for k, v in sorted(vocab.items(), key=lambda kv: -len(kv[0]))
+        for k, v in sorted(vocab.values(), key=lambda kv: -len(kv[0]))
     ]
-    _VOCAB_CACHE = (mtime, rules)
+    _VOCAB_CACHE = (cache_key, rules)
     return rules
 
 
@@ -272,8 +342,10 @@ CODEMIX_PROMPT = (
 
 def echoes_prompt(text: str, prompt: str = CODEMIX_PROMPT) -> bool:
     """Whisper sometimes returns (part of) the prompt instead of the audio."""
-    words = [w for w in re.findall(r"[\w\u0900-\u097F]+", prompt.casefold()) if len(w) > 1]
-    got = set(re.findall(r"[\w\u0900-\u097F]+", (text or "").casefold()))
+    # Whisper writes \u0926\u0942\u0902\u0917\u093E for the prompt's \u0926\u0942\u0901\u0917\u093E: treat chandrabindu as anusvara.
+    fold = lambda s: s.casefold().replace("\u0901", "\u0902")  # noqa: E731
+    words = [w for w in re.findall(r"[\w\u0900-\u097F]+", fold(prompt)) if len(w) > 1]
+    got = set(re.findall(r"[\w\u0900-\u097F]+", fold(text or "")))
     if not words or not got:
         return False
     return sum(1 for w in words if w in got) / len(words) >= 0.5
@@ -532,7 +604,84 @@ GROQ_QUOTA_COOLDOWN_S = 3 * 60
 # fresh DNS+TCP+TLS handshake (measured 0.3-0.9s). Keep them much longer and
 # warm the connection when recording starts.
 KEEPALIVE_S = 120.0
-HTTP_LIMITS = httpx.Limits(max_keepalive_connections=4, keepalive_expiry=KEEPALIVE_S)
+HTTP_LIMITS = httpx.Limits(max_keepalive_connections=6, keepalive_expiry=KEEPALIVE_S)
+
+# Second model for slow or failed transcriptions. Groq counts requests per
+# model (2000/day each on this account), so the backup does not eat into the
+# primary's quota. large-v3 stays primary: turbo garbles Hindi romanization.
+ALT_TRANSCRIPTION_MODEL = "whisper-large-v3-turbo"
+# Ask the backup model when the primary has not answered after this long
+# (plus a little per second of audio). 2026-11-10: large-v3 p50 2.0 s, worst
+# 4.4 s on 20 s Opus packets; FLAC worst cases reached 11-15 s.
+HEDGE_AFTER_S = 2.5
+HEDGE_PER_AUDIO_S = 0.05
+_HEDGE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="vaani-groq")
+
+
+def _english_response(response: httpx.Response) -> bool:
+    try:
+        return _normalize_lang(response.json().get("language")) == "en"
+    except Exception:
+        return False
+
+
+# Packets Whisper does not label English go to Gemini (see
+# GroqClient._gemini_non_english). The wait is bounded; on timeout the old
+# Whisper path runs.
+GEMINI_NON_EN_TIMEOUT_S = 10.0
+
+
+def hindi_gemini_enabled() -> bool:
+    """``VAANI_HINDI_GEMINI=0`` keeps non-English packets on Whisper only."""
+    flag = os.environ.get("VAANI_HINDI_GEMINI", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+CONTEXT_PROMPT_CHARS = 200
+
+
+def context_prompt(context: str | None) -> str | None:
+    """Whisper prompt from the previous packet's text, or None.
+
+    A packet heard alone loses context: the final "or not?" (1.4 s) came
+    back as "Понятно." or "Connect."; with the previous packet's text as
+    prompt it came back as "or not?" in 3 of 3 runs (2026-11-10). Only
+    English context is sent; Latin Hinglish could push Whisper toward a
+    different script or a translation.
+    """
+    text = " ".join((context or "").split())
+    if not text or not looks_like_english_prose(text):
+        return None
+    if len(text) > CONTEXT_PROMPT_CHARS:
+        text = text[-CONTEXT_PROMPT_CHARS:]
+        text = text.split(" ", 1)[1] if " " in text else text
+    return text
+
+
+def echoes_context(text: str, prompt: str) -> bool:
+    """True when Whisper returned (a run of) its context instead of new audio."""
+    words = re.findall(r"[\w']+", (text or "").casefold())
+    ctx = re.findall(r"[\w']+", (prompt or "").casefold())
+    if len(words) < 4 or len(words) > len(ctx):
+        return False
+    n = len(words)
+    return any(ctx[i : i + n] == words for i in range(len(ctx) - n + 1))
+
+
+def alt_transcription_model(primary: str) -> str | None:
+    """``VAANI_STT_ALT_MODEL``: backup model id, or ``off``."""
+    alt = os.environ.get("VAANI_STT_ALT_MODEL", ALT_TRANSCRIPTION_MODEL).strip()
+    if not alt or alt.lower() in {"0", "off", "none", "no"} or alt == primary:
+        return None
+    return alt
+
+
+def hedge_delay_s(audio_s: float) -> float:
+    try:
+        base = float(os.environ.get("VAANI_STT_HEDGE_S", HEDGE_AFTER_S))
+    except ValueError:
+        base = HEDGE_AFTER_S
+    return max(0.5, base + HEDGE_PER_AUDIO_S * max(0.0, audio_s))
 
 
 class GroqClient:
@@ -563,11 +712,17 @@ class GroqClient:
     def _groq_in_quota_cooldown(self) -> bool:
         return self._clock() < self._quota_skip_until
 
-    def _note_groq_quota_fail(self) -> None:
-        self._quota_skip_until = self._clock() + GROQ_QUOTA_COOLDOWN_S
+    def _note_groq_quota_fail(self, retry_after: str | None) -> None:
+        try:
+            delay = float(retry_after or "")
+        except ValueError:
+            delay = GROQ_QUOTA_COOLDOWN_S
+        if not math.isfinite(delay) or delay <= 0:
+            delay = GROQ_QUOTA_COOLDOWN_S
+        self._quota_skip_until = self._clock() + delay
         self._logger.warning(
             "event=groq_quota_cooldown seconds=%.0f",
-            GROQ_QUOTA_COOLDOWN_S,
+            delay,
         )
 
     def _note_groq_success(self) -> None:
@@ -662,6 +817,93 @@ class GroqClient:
         )
         return timeout, deadline
 
+    def _post_audio(
+        self,
+        key: str,
+        payload: bytes,
+        name: str,
+        content_type: str,
+        data: dict[str, str],
+        *,
+        timeout: httpx.Timeout,
+        deadline: float,
+        cancel: Event | None,
+        audio_s: float,
+    ) -> tuple[httpx.Response, str]:
+        """POST one transcription; fall back to (or race) the backup model.
+
+        The backup starts when the primary fails (429/5xx/network) or has not
+        answered after :func:`hedge_delay_s`. The first good answer wins,
+        except that a backup answer that is not English waits for the primary
+        (turbo garbles Hindi romanization) unless the primary fails.
+        """
+        primary = str(data.get("model") or self.settings.transcription_model)
+        alternate = alt_transcription_model(primary)
+
+        def call(model: str) -> httpx.Response:
+            body = dict(data)
+            body["model"] = model
+            return self._request(
+                "POST",
+                "/audio/transcriptions",
+                key,
+                deadline=deadline,
+                cancel=cancel,
+                files={"file": (name, payload, content_type)},
+                data=body,
+                timeout=timeout,
+            )
+
+        if alternate is None:
+            return call(primary), primary
+
+        pending: dict[concurrent.futures.Future, str] = {_HEDGE_POOL.submit(call, primary): primary}
+        hedge_at = self._clock() + hedge_delay_s(audio_s)
+        alt_started = False
+        held: tuple[httpx.Response, str] | None = None  # non-English backup answer
+        failure: tuple[httpx.Response, str] | None = None
+        error: BaseException | None = None
+
+        def start_alternate(reason: str) -> None:
+            nonlocal alt_started
+            alt_started = True
+            pending[_HEDGE_POOL.submit(call, alternate)] = alternate
+            self._logger.info("event=groq_backup_model model=%s reason=%s", alternate, reason)
+
+        while pending:
+            done, _ = concurrent.futures.wait(
+                list(pending), timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in done:
+                model = pending.pop(future)
+                try:
+                    response = future.result()
+                except GroqError as exc:
+                    if exc.category == "cancelled":
+                        raise
+                    error = exc
+                    response = None
+                if response is not None and response.status_code < 400:
+                    if model == alternate and primary in pending.values() and not _english_response(response):
+                        held = (response, model)
+                        continue
+                    if model == alternate:
+                        self._logger.info("event=groq_backup_model_won model=%s", model)
+                    return response, model
+                if response is not None:
+                    failure = (response, model)
+                if model == primary and not alt_started:
+                    start_alternate("primary_failed")
+            if cancel is not None and cancel.is_set():
+                raise GroqError("cancelled", "request cancelled")
+            if not alt_started and self._clock() >= hedge_at and pending:
+                start_alternate("slow")
+        if held is not None:
+            return held
+        if failure is not None:
+            return failure
+        raise error if error is not None else GroqError("network", "request failed")
+
     def transcribe(
         self,
         audio: Path,
@@ -713,20 +955,24 @@ class GroqClient:
                 data["language"] = language
             if prompt:
                 data["prompt"] = prompt
-            with upload_path.open("rb") as fh:
-                response = self._request(
-                    "POST",
-                    "/audio/transcriptions",
-                    key,
-                    deadline=deadline,
-                    cancel=cancel,
-                    files={"file": (upload_name, fh, content_type)},
-                    data=data,
-                    timeout=timeout,
-                )
+            try:
+                audio_s = max(0.0, (Path(audio).stat().st_size - 44) / 32000.0)
+            except OSError:
+                audio_s = 0.0
+            response, model_used = self._post_audio(
+                key,
+                upload_path.read_bytes(),
+                upload_name,
+                content_type,
+                data,
+                timeout=timeout,
+                deadline=deadline,
+                cancel=cancel,
+                audio_s=audio_s,
+            )
             if response.status_code >= 400:
                 if response.status_code in (402, 429):
-                    self._note_groq_quota_fail()
+                    self._note_groq_quota_fail(response.headers.get("Retry-After"))
                     raise GroqError("quota")
                 raise GroqError("http")
             try:
@@ -742,10 +988,11 @@ class GroqClient:
                 raise GroqError("malformed", "empty transcription")
             self._note_groq_success()
             self._logger.info(
-                "event=groq_transcribe_done chars=%s language=%s elapsed=%.2f",
+                "event=groq_transcribe_done chars=%s language=%s elapsed=%.2f model=%s",
                 len(text),
                 detected or language or "unknown",
                 self._clock() - started,
+                model_used,
             )
             return TranscriptResult(text, detected if isinstance(detected, str) else language)
         finally:
@@ -768,62 +1015,45 @@ class GroqClient:
         cancel: Event | None = None,
         delete_audio: bool = False,
         parallel: bool = False,
+        context: str | None = None,
     ) -> TranscriptResult:
         """Latin Hinglish + English mix via parallel Whisper en+hi + pick.
+
+        ``context``: text of the previous dictation packet, sent to Whisper as
+        its prompt (see :func:`context_prompt`).
 
         ``parallel``: start the Hindi pass alongside English instead of after it
         (assistant mode — short, often Hinglish commands; saves one round trip).
 
-        Gemini STT is opt-in (``VAANI_USE_GEMINI=1``); default is Groq-only.
+        Gemini can run first or back up Groq when it reaches its quota.
         """
+        from .gemini_stt import gemini_api_key, gemini_stt_enabled
+
         path = Path(audio)
         started = self._clock()
+        gemini_first = gemini_stt_enabled()
+        fallback_enabled = os.environ.get("VAANI_GEMINI_QUOTA_FALLBACK", "").strip().casefold() in {
+            "1", "true", "yes", "on",
+        }
+        fallback_key = gemini_api_key() if fallback_enabled else None
+        gemini_attempted = False
         try:
-            from .gemini_stt import gemini_api_key, gemini_stt_enabled, transcribe_with_gemini
-
-            if gemini_stt_enabled():
-                gkey = gemini_api_key()
-                if gkey and self._gemini_in_cooldown():
-                    self._logger.info(
-                        "event=gemini_cooldown_skip strikes=%s until_in=%.1f",
-                        self._gemini_quota_strikes,
-                        max(0.0, self._gemini_skip_until - self._clock()),
-                    )
-                elif gkey:
-                    try:
-                        gem = transcribe_with_gemini(
-                            path,
-                            gkey,
-                            cancel=cancel,
-                            clock=self._clock,
-                            logger=self._logger,
-                        )
-                        if gem.text:
-                            self._note_gemini_success()
-                            self._logger.info(
-                                "event=groq_transcribe_pick provider=gemini chars=%s "
-                                "elapsed=%.2f preview=%r",
-                                len(gem.text),
-                                self._clock() - started,
-                                (gem.text[:80] + "…") if len(gem.text) > 80 else gem.text,
-                            )
-                            return gem
-                    except GroqError as exc:
-                        if exc.category == "cancelled":
-                            raise
-                        if exc.category == "quota":
-                            self._note_gemini_quota_fail()
-                        self._logger.warning(
-                            "event=gemini_transcribe_fallback detail=%s", exc.category
-                        )
-                    except Exception as exc:
-                        self._logger.warning(
-                            "event=gemini_transcribe_fallback detail=%s",
-                            type(exc).__name__,
-                        )
+            if cancel is not None and cancel.is_set():
+                raise GroqError("cancelled", "request cancelled")
+            if fallback_key and self._groq_in_quota_cooldown():
+                gemini_attempted = True
+                gem = self._transcribe_gemini(path, fallback_key, cancel=cancel, reason="groq_quota")
+                if gem is not None:
+                    return gem
+                raise GroqError("quota", "Groq quota cooldown and Gemini unavailable")
+            if gemini_first and (gemini_key := gemini_api_key()):
+                gemini_attempted = True
+                gem = self._transcribe_gemini(path, gemini_key, cancel=cancel, reason="preferred")
+                if gem is not None:
+                    return gem
 
             if not parallel and stt_lang_mode() == "auto":
-                return self._transcribe_auto(path, key, cancel=cancel, started=started)
+                return self._transcribe_auto(path, key, cancel=cancel, started=started, context=context)
 
             # English first (1 API call). Hindi only when English is weak /
             # Hinglish-ish — parallel en+hi was burning free-tier RPM and
@@ -931,6 +1161,12 @@ class GroqClient:
             return TranscriptResult(
                 picked, "en" if pick_reason == "en_prose" else "hi", candidates
             )
+        except GroqError as exc:
+            if exc.category == "quota" and fallback_key and not gemini_attempted:
+                gem = self._transcribe_gemini(path, fallback_key, cancel=cancel, reason="groq_quota")
+                if gem is not None:
+                    return gem
+            raise
         finally:
             if delete_audio:
                 try:
@@ -938,8 +1174,83 @@ class GroqClient:
                 except OSError:
                     pass
 
+    def _transcribe_gemini(
+        self, path: Path, key: str, *, cancel: Event | None, reason: str
+    ) -> TranscriptResult | None:
+        from .gemini_stt import transcribe_with_gemini
+
+        if self._gemini_in_cooldown():
+            self._logger.info("event=gemini_cooldown_skip strikes=%s", self._gemini_quota_strikes)
+            return None
+        try:
+            gem = transcribe_with_gemini(path, key, cancel=cancel, clock=self._clock, logger=self._logger)
+        except GroqError as exc:
+            if exc.category == "cancelled":
+                raise
+            if exc.category == "quota":
+                self._note_gemini_quota_fail()
+            self._logger.warning("event=gemini_transcribe_fallback detail=%s", exc.category)
+            return None
+        except Exception as exc:
+            self._logger.warning("event=gemini_transcribe_fallback detail=%s", type(exc).__name__)
+            return None
+        if not gem.text:
+            return None
+        self._note_gemini_success()
+        self._logger.info(
+            "event=groq_transcribe_pick provider=gemini reason=%s chars=%s", reason, len(gem.text)
+        )
+        return gem
+
+    def _gemini_non_english(
+        self, path: Path, *, cancel: Event | None, reason: str, started: float
+    ) -> TranscriptResult | None:
+        """Gemini transcript for a packet Whisper did not label English.
+
+        2026-11-10, five such archive packets: four were English speech that
+        Whisper labelled Hindi/Marathi and then *translated* into Hindi
+        ("agar aap ise dekh sakte hain…" for "If you look at it, I can
+        actually select the template"); one was real Hindi, which the
+        Whisper path garbled ("dekhana padega YouTube" for "dekhna padega ye
+        toh"). Gemini returned the right English or natural Hinglish for all
+        five, in 4-7 s. None (→ old Whisper path) when off, unavailable,
+        in quota cooldown, failed, or slower than ``GEMINI_NON_EN_TIMEOUT_S``.
+        """
+        if not hindi_gemini_enabled():
+            return None
+        from .gemini_stt import gemini_api_key, transcribe_with_gemini
+
+        gkey = gemini_api_key()
+        if not gkey or self._gemini_in_cooldown():
+            return None
+        try:
+            gem = transcribe_with_gemini(
+                path, gkey, cancel=cancel, clock=self._clock, logger=self._logger,
+                timeout_s=GEMINI_NON_EN_TIMEOUT_S,
+            )
+        except GroqError as exc:
+            if exc.category == "cancelled":
+                raise
+            if exc.category == "quota":
+                self._note_gemini_quota_fail()
+            self._logger.warning("event=gemini_non_en_fallback detail=%s", exc.category)
+            return None
+        except Exception as exc:
+            self._logger.warning("event=gemini_non_en_fallback detail=%s", type(exc).__name__)
+            return None
+        self._note_gemini_success()
+        final = guard_transcription(gem.text or "") or ""
+        self._logger.info(
+            "event=groq_transcribe_pick provider=gemini reason=%s_gemini chars=%s elapsed=%.2f preview=%r",
+            reason,
+            len(final),
+            self._clock() - started,
+            (final[:80] + "…") if len(final) > 80 else final,
+        )
+        return TranscriptResult(final, "en" if looks_like_english_prose(final) else "hi")
+
     def _transcribe_auto(
-        self, path: Path, key: str, *, cancel: Event | None, started: float
+        self, path: Path, key: str, *, cancel: Event | None, started: float, context: str | None = None
     ) -> TranscriptResult:
         """One Whisper call with language auto-detect.
 
@@ -949,10 +1260,28 @@ class GroqClient:
         romanized to everyday Latin Hinglish. Whisper often labels Hinglish as
         Urdu (Arabic script) or another language — retry forced Hindi then.
         """
-        res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=None)
+        prompt = context_prompt(context)
+        res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=prompt)
+        if prompt and echoes_context(res.text or "", prompt):
+            self._logger.info("event=stt_context_echo retry=no_prompt")
+            res = self.transcribe(path, key, cancel=cancel, delete_audio=False, language=None, prompt=None)
         text = (res.text or "").strip()
         lang = _normalize_lang(res.language)
         reason = f"auto_{lang or 'unknown'}"
+        latin = bool(text) and not _ARABIC_SCRIPT_RE.search(text) and not has_devanagari(text)
+        # Short packets get random language labels: a final "Or not?" came back
+        # as Portuguese and was dropped by a rule that removed 1-2 word outputs
+        # under foreign labels (v2026.11.10). VAD already keeps noise out, so
+        # short English text is kept like any other English text.
+        if lang not in {"en", "hi"} and latin and looks_like_english_prose(text) and _hinglish_density(text) < 0.12:
+            # Whisper labels accented English "Norwegian Nynorsk", "Welsh"... The
+            # old forced-Hindi retry with a Hindi prompt turned these packets
+            # into prompt echoes ("bhej doonga, phir dashboard check kar dena").
+            lang, reason = "en", f"{reason}_latin_en"
+        if lang != "en":
+            gem = self._gemini_non_english(path, cancel=cancel, reason=reason, started=started)
+            if gem is not None:
+                return gem
         if lang not in {"en", "hi"}:
             try:
                 hi_res = self.transcribe(

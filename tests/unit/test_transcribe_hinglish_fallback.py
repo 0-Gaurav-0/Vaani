@@ -4,6 +4,7 @@ from __future__ import annotations
 from threading import Event
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from vaani.groq import (
@@ -143,6 +144,43 @@ def test_default_skips_gemini_even_with_key(tmp_path, monkeypatch):
     gem.assert_not_called()
     assert seen == ["en"]
     assert "hello" in out.text.casefold()
+
+
+def test_groq_quota_switches_to_gemini_until_retry_after(tmp_path, monkeypatch):
+    monkeypatch.setenv("VAANI_GEMINI_QUOTA_FALLBACK", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.delenv("VAANI_USE_GEMINI", raising=False)
+    monkeypatch.setenv("VAANI_STT_LANG_MODE", "auto")
+    monkeypatch.setenv("VAANI_STT_ALT_MODEL", "whisper-large-v3-turbo")
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFF")
+    started = 1000.0
+    now = [started]
+    calls = []
+
+    def groq_request(request):
+        calls.append(request.url.path)
+        if now[0] < started + 600:
+            return httpx.Response(429, headers={"Retry-After": "600"})
+        return httpx.Response(200, json={"text": "The report is ready to share.", "language": "en"})
+
+    with patch(
+        "vaani.gemini_stt.transcribe_with_gemini",
+        return_value=TranscriptResult("Gemini transcribed this dictation.", "gemini"),
+    ) as gemini:
+        client = GroqClient(transport=httpx.MockTransport(groq_request), clock=lambda: now[0])
+        try:
+            assert client.transcribe_hinglish(wav, "groq-key").language == "gemini"
+            assert len(calls) == 2  # both Groq Whisper models had reached quota
+            now[0] += 599
+            assert client.transcribe_hinglish(wav, "groq-key").language == "gemini"
+            assert len(calls) == 2
+            now[0] += 1
+            assert client.transcribe_hinglish(wav, "groq-key").text == "The report is ready to share"
+            assert len(calls) == 3
+            assert gemini.call_count == 2
+        finally:
+            client.close()
 
 
 def test_fallback_invokes_hi_when_en_is_weak(tmp_path):

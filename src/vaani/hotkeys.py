@@ -13,6 +13,46 @@ SMART = "smart"
 LITERAL = "literal"
 ASSISTANT = "assistant"
 
+# Esc is read globally, so a single Esc meant for another app (stopping an
+# agent, dismissing a screenshot tool) used to cancel the dictation and delete
+# its audio. Cancel now needs two presses within this window.
+ESC_DOUBLE_S = 0.6
+
+
+def esc_double_window_s() -> float:
+    import os
+
+    try:
+        return max(0.0, float(os.environ.get("VAANI_ESC_DOUBLE_S", ESC_DOUBLE_S)))
+    except ValueError:
+        return ESC_DOUBLE_S
+
+
+class EscapeGate:
+    """Turn Esc presses into a cancel only on a quick double press.
+
+    ``VAANI_ESC_DOUBLE_S=0`` restores single-press cancel.
+    """
+
+    def __init__(self, window_s: float | None = None, clock: Callable[[], float] | None = None):
+        self.window_s = esc_double_window_s() if window_s is None else window_s
+        self._clock = clock or time.monotonic
+        self._armed_at: float | None = None
+
+    def press(self) -> bool:
+        """Register one Esc press (key-down edge); True means cancel now."""
+        if self.window_s <= 0:
+            return True
+        now = self._clock()
+        if self._armed_at is not None and now - self._armed_at <= self.window_s:
+            self._armed_at = None
+            return True
+        self._armed_at = now
+        return False
+
+    def reset(self) -> None:
+        self._armed_at = None
+
 @dataclass(frozen=True)
 class HotkeyRegistration:
     mode: str
@@ -196,6 +236,7 @@ class XInputHotkeyManager:
         self.super_keys = {133, 134} # Super_L / Super_R
         self.space, self.escape = 65, 9
         self._escape_seen = False
+        self._escape_gate = EscapeGate()
 
     def _resolve_keycodes(self) -> None:
         try:
@@ -276,7 +317,7 @@ class XInputHotkeyManager:
                 }
                 if self.escape in down and not self._escape_seen:
                     self._escape_seen = True
-                    if self.on_cancel:
+                    if self.on_cancel and self._escape_gate.press():
                         self.on_cancel()
                 elif self.escape not in down:
                     self._escape_seen = False
@@ -478,6 +519,10 @@ LATCH_DOUBLE_S = 0.4  # second click within this → assistant instead of dictat
 MEETING_TAP_S = 0.5  # TrackPoint + R taps closer than this count together (R R = stop)
 GENERIC_EVENT_CODE = 35  # X11 GenericEvent (carries XInput2 events)
 XI_RAW_KEY_PRESS = 13
+XI_HIERARCHY_CHANGED = 11
+# Seconds after a device change to look the TrackPoint up again. The second
+# look covers a slow re-add or a scroll setting applied late by the desktop.
+DEVICE_RECHECK_S = (0.5, 3.0)
 
 
 def resolve_latch_keycode(dpy: Any) -> int | None:
@@ -552,6 +597,7 @@ class MiddleButtonHotkeyManager:
         self._saved_scroll_button: str | None = None
         self._escape = 9
         self._escape_seen = False
+        self._escape_gate = EscapeGate(clock=clock)
         self._session_active = False
         self._held_mode: str | None = None
         self._ignore_until_up = False
@@ -577,6 +623,7 @@ class MiddleButtonHotkeyManager:
         self._meeting_hold = False
         self._dpy: Any = None
         self._root: Any = None
+        self._device_checks: list[float] = []
 
     def _xinput(self, *args: str) -> str:
         return subprocess.check_output(["xinput", *args], text=True, stderr=subprocess.DEVNULL)
@@ -678,7 +725,8 @@ class MiddleButtonHotkeyManager:
         try:
             props = self._xinput("list-props", pid)
             m = re.search(r"libinput Button Scrolling Button[^:]*:\s*(\d+)", props)
-            if m:
+            # Already 0 means we did it earlier: keep the saved original value.
+            if m and m.group(1) != "0":
                 self._saved_scroll_button = m.group(1)
                 subprocess.run(
                     ["xinput", "set-prop", pid, "libinput Button Scrolling Button", "0"],
@@ -688,6 +736,33 @@ class MiddleButtonHotkeyManager:
                 )
         except Exception:
             pass
+
+    def on_devices_changed(self) -> None:
+        """An input device came or went; look the TrackPoint up again shortly."""
+        now = self._clock()
+        self._device_checks = [now + delay for delay in DEVICE_RECHECK_S]
+
+    def device_tick(self) -> None:
+        """Follow the TrackPoint when a driver reload or replug recreates it.
+
+        The new device gets a new X id (the old id can become the touchpad) and
+        default button scrolling, which withholds button 2 while it is held.
+        """
+        if not self._device_checks or self._clock() < self._device_checks[0]:
+            return
+        self._device_checks.pop(0)
+        old = self._pointer_id
+        self._resolve_devices()
+        self._disable_button_scroll()
+        if self._pointer_id != old:
+            try:
+                import logging
+
+                logging.getLogger("vaani").info(
+                    "event=trackpoint_changed old=%s new=%s", old, self._pointer_id
+                )
+            except Exception:
+                pass
 
     def _restore_button_scroll(self) -> None:
         pid = self._pointer_id
@@ -725,6 +800,17 @@ class MiddleButtonHotkeyManager:
         except Exception:
             return False
         return bool(re.search(rf"key\[{self._escape}\]=down", out))
+
+    def on_escape_press(self) -> None:
+        """One Esc key-down. The first press of a pair only arms the cancel."""
+        if self._escape_gate.press():
+            try:
+                import logging
+
+                logging.getLogger("vaani").info("event=esc_double_cancel")
+            except Exception:
+                pass
+            self._cancel_now()
 
     def _cancel_now(self) -> None:
         """Esc (or equivalent): abort session; only ignore middle-button if it is down."""
@@ -1053,6 +1139,7 @@ class MiddleButtonHotkeyManager:
         # press, no grab. (An XGrabKey on Fn turned into an active keyboard
         # grab while Fn was held, swallowing Fn+F1/F2/F3 mute/volume.)
         raw_opcode = self._select_raw_keys(dpy, root) if self._latch_keycode else None
+        device_opcode = self._select_device_changes(dpy, root)
         try:
             dpy.sync()
         except Exception:
@@ -1062,6 +1149,7 @@ class MiddleButtonHotkeyManager:
         try:
             while not self._stop.is_set():
                 try:
+                    self.device_tick()
                     self.latch_tick()
                     self.meeting_tick()
                     self._sync_trackpoint_release()
@@ -1073,7 +1161,7 @@ class MiddleButtonHotkeyManager:
                     esc = self._escape_down(dpy)
                     if esc and not self._escape_seen:
                         self._escape_seen = True
-                        self._cancel_now()
+                        self.on_escape_press()
                     elif not esc:
                         self._escape_seen = False
 
@@ -1083,6 +1171,14 @@ class MiddleButtonHotkeyManager:
                     while dpy.pending_events():
                         ev = dpy.next_event()
                         detail = getattr(ev, "detail", None)
+                        if (
+                            device_opcode is not None
+                            and ev.type == GENERIC_EVENT_CODE
+                            and getattr(ev, "extension", None) == device_opcode
+                            and getattr(ev, "evtype", None) == XI_HIERARCHY_CHANGED
+                        ):
+                            self.on_devices_changed()
+                            continue
                         if raw_opcode is not None and ev.type == GENERIC_EVENT_CODE:
                             if (
                                 getattr(ev, "extension", None) == raw_opcode
@@ -1144,7 +1240,22 @@ class MiddleButtonHotkeyManager:
         except Exception:
             return None
 
+    @staticmethod
+    def _select_device_changes(dpy: Any, root: Any) -> int | None:
+        """Subscribe to XI2 HierarchyChanged on root; returns the XInput opcode."""
+        try:
+            from Xlib.ext import xinput
+
+            ext = dpy.query_extension("XInputExtension")
+            if not ext or not ext.present:
+                return None
+            root.xinput_select_events([(xinput.AllDevices, xinput.HierarchyChangedMask)])
+            return int(ext.major_opcode)
+        except Exception:
+            return None
+
     def register(self) -> None:
+        self._device_checks = []
         self._resolve_devices()
         self._disable_button_scroll()
         self._gesture.reset()

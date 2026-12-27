@@ -307,6 +307,13 @@ def _run_x11(settings: Settings) -> int:
         on_abort_quiet=controller.abort_quiet,
     )
     controller.hotkeys = hotkeys
+    # Learn misheard names/terms from recent dictations while the user is idle.
+    try:
+        from ...learning import IdleLearner
+
+        IdleLearner(is_busy=lambda: controller.state is not _AppState.IDLE, logger=logger).start()
+    except Exception as exc:
+        logger.warning("event=learn_start_failed detail=%s", type(exc).__name__)
     snap_listener = None
     try:
         log_path = settings.log_dir / "vaani.log"
@@ -325,7 +332,7 @@ def _run_x11(settings: Settings) -> int:
             log_path,
             settings.debug,
             session_type,
-            "gemini" if gemini_stt_enabled() else "groq",
+            "local" if controller.local_stt is not None else ("gemini" if gemini_stt_enabled() else "groq"),
         )
         hotkeys.register()
         snap_on = False
@@ -396,7 +403,7 @@ def _run_x11(settings: Settings) -> int:
                 extras.append("say “hey Vaani” to start assistant")
         logger.info(
             "startup complete; hold ThinkPad middle button to dictate (release to stop); "
-            "double-press+hold for assistant; Esc cancels while pill is up; "
+            "double-press+hold for assistant; Esc twice cancels while pill is up; "
             "agent handoffs dismiss the pill when Hermes accepts the task"
             + (("; " + "; ".join(extras)) if extras else "")
         )

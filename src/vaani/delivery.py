@@ -1,11 +1,14 @@
 """Privacy-preserving clipboard and XTEST text delivery."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import subprocess
 from enum import Enum
 from typing import Any, Callable
+
+LOGGER = logging.getLogger("vaani")
 
 
 class DeliveryStatus(str, Enum):
@@ -119,8 +122,10 @@ class ClipboardDelivery:
             return DeliveryStatus.FAILED
         # Safety probe immediately before replacing the selection.
         pre_target_ok = snapshot is None or self.target is None or self._same_target(snapshot)
+        started = time.monotonic()
         try: self.clipboard.set_text(text)
         except Exception: return DeliveryStatus.FAILED
+        set_s = time.monotonic() - started
         deadline = time.monotonic() + self.readback_timeout
         verified = False
         while time.monotonic() < deadline and not self._cancelled.is_set():
@@ -128,6 +133,9 @@ class ClipboardDelivery:
                 if self.clipboard.read_text() == text: verified = True; break
             except Exception: pass
             self._sleep(0.01)
+        total_s = time.monotonic() - started
+        if total_s > 0.3:
+            LOGGER.warning("event=clipboard_slow set=%.2f total=%.2f verified=%s", set_s, total_s, verified)
         if not verified or self._cancelled.is_set(): return DeliveryStatus.FAILED
         if not pre_target_ok or (snapshot is not None and not self._same_target(snapshot)):
             return DeliveryStatus.CLIPBOARD_ONLY

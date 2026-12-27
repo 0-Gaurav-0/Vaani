@@ -646,3 +646,116 @@ def test_resolve_latch_keycode_env_and_xf86(monkeypatch):
     monkeypatch.delenv("VAANI_LATCH_KEYCODE")
     monkeypatch.setenv("VAANI_LATCH_KEYSYM", "off")
     assert resolve_latch_keycode(dpy) is None
+
+
+def test_escape_gate_needs_double_press():
+    from vaani.hotkeys import EscapeGate
+
+    now = [100.0]
+    gate = EscapeGate(window_s=0.6, clock=lambda: now[0])
+    assert gate.press() is False  # single Esc (another app's) does nothing
+    now[0] += 0.3
+    assert gate.press() is True  # quick second press cancels
+    now[0] += 0.1
+    assert gate.press() is False  # the pair was consumed
+    now[0] += 1.0
+    assert gate.press() is False  # too slow: re-arms instead
+    assert EscapeGate(window_s=0).press() is True  # VAANI_ESC_DOUBLE_S=0
+
+
+def test_single_escape_does_not_cancel_dictation(monkeypatch):
+    from vaani.hotkeys import MiddleButtonHotkeyManager
+
+    now = [10.0]
+    cancels = []
+    manager = MiddleButtonHotkeyManager(
+        lambda _mode: True, on_cancel=lambda: cancels.append(1), clock=lambda: now[0]
+    )
+    monkeypatch.setattr(manager, "_trackpoint_middle_state", lambda: False)
+    manager.on_escape_press()
+    assert cancels == []
+    now[0] += 2.0
+    manager.on_escape_press()
+    assert cancels == []
+    now[0] += 0.2
+    manager.on_escape_press()
+    assert cancels == [1]
+
+
+class _FakeXinput:
+    """Minimal `xinput` for one TrackPoint whose id and scroll button can change."""
+
+    def __init__(self, monkeypatch, manager):
+        self.trackpoint = "13"
+        self.scroll = {"13": "2"}
+        self.down = set()
+        monkeypatch.setattr(manager, "_xinput", self.query)
+        monkeypatch.setattr("vaani.hotkeys.subprocess.run", self.run)
+
+    def query(self, *args):
+        if args == ("list",):
+            return f"Elan TrackPoint id={self.trackpoint}" if self.trackpoint else ""
+        if args[:2] == ("list", "--id-only"):
+            return f"{self.trackpoint}\n" if args[2] == "Elan TrackPoint" else "14\n"
+        if args[0] == "list-props":
+            return f"libinput Button Scrolling Button (326):\t{self.scroll[args[1]]}"
+        assert args[0] == "query-state"
+        return f"button[2]={'down' if args[1] in self.down else 'up'}"
+
+    def run(self, argv, **_kwargs):
+        assert argv[:2] == ["xinput", "set-prop"]
+        self.scroll[argv[2]] = argv[4]
+
+
+def _device_manager(monkeypatch):
+    from vaani.hotkeys import MiddleButtonHotkeyManager
+
+    clock = _Clock()
+    manager = MiddleButtonHotkeyManager(lambda _mode: True, clock=clock)
+    fake = _FakeXinput(monkeypatch, manager)
+    manager._resolve_devices()
+    manager._disable_button_scroll()
+    return manager, fake, clock
+
+
+def test_trackpoint_with_new_id_after_driver_reload_is_followed(monkeypatch):
+    m, fake, clock = _device_manager(monkeypatch)
+    fake.trackpoint = "12"
+    fake.scroll = {"12": "2"}  # new device, driver defaults
+    fake.down = {"12"}
+    assert m._handle_button_event(X.ButtonPress) is False  # the reported failure
+    m.on_devices_changed()
+    m.device_tick()
+    assert m._pointer_id == "13"  # waits for the event burst to settle
+    clock.t += 0.6
+    m.device_tick()
+    assert m._pointer_id == "12"
+    assert fake.scroll["12"] == "0"
+    assert m._handle_button_event(X.ButtonPress) is True
+
+
+def test_unrelated_hotplug_keeps_original_scroll_button(monkeypatch):
+    m, fake, clock = _device_manager(monkeypatch)
+    m.on_devices_changed()
+    for _ in range(2):
+        clock.t += 3
+        m.device_tick()
+    assert m._device_checks == []
+    assert fake.scroll["13"] == "0"
+    m._restore_button_scroll()
+    assert fake.scroll["13"] == "2"
+
+
+def test_trackpoint_missing_at_first_check_is_found_later(monkeypatch):
+    m, fake, clock = _device_manager(monkeypatch)
+    fake.trackpoint = None
+    m.on_devices_changed()
+    clock.t += 0.6
+    m.device_tick()
+    assert m._pointer_id is None
+    fake.trackpoint = "12"
+    fake.scroll = {"12": "2"}
+    clock.t += 3
+    m.device_tick()
+    assert m._pointer_id == "12"
+    assert fake.scroll["12"] == "0"

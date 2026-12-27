@@ -12,7 +12,7 @@ Meeting mode currently requires the Linux/X11 runtime.
 ## Current features
 
 - **Hold-to-talk dictation:** hold the ThinkPad TrackPoint middle button to
-  record; release it to transcribe and paste.
+  record. Local mode transcribes while you speak and pastes after release.
 - **Hands-free dictation:** use the Fn latch and middle button to record
   without holding the button. Dictation stops and processes at ten minutes.
 - **Hinglish text:** Groq Whisper supports mixed English and Hindi. Optional
@@ -39,7 +39,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the October 2026 update and
 ## How it works
 
 ```text
-Dictation shortcut → microphone capture → Groq or optional Gemini
+Dictation shortcut → microphone capture → local models, Groq, or Gemini
                                       → text → clipboard + paste
 
 Assistant shortcut → transcription → app/site/media action
@@ -47,7 +47,7 @@ Assistant shortcut → transcription → app/site/media action
                                    → optional Hermes/Codex task
 
 Meeting shortcut → microphone + system capture → saved meeting job
-                                              → background Gemini worker
+                                              → configured meeting worker
                                               → transcript.md
 ```
 
@@ -108,6 +108,11 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `GROQ_API_KEY` | Process-local override for the Groq keyring value |
 | `GEMINI_API_KEY` | Gemini dictation and meeting transcription |
 | `VAANI_USE_GEMINI=1` | Enable Gemini dictation; a key alone does not enable it |
+| `VAANI_GEMINI_QUOTA_FALLBACK=1` | Use Gemini for dictation when Groq reaches its quota |
+| `VAANI_DICTATION_STT=local` | Transcribe regular dictation in the background with local models |
+| `VAANI_LOCAL_MODEL=shruti` | Use only Shruti for local dictation, even if Parakeet is installed |
+| `VAANI_MEETING_TRANSCRIPTION=cli` | Transcribe meeting audio locally and format with Codex CLI, then Claude Code if needed |
+| `VAANI_MEETING_TRANSCRIPTION=0` | Save meeting audio locally and pause automatic transcription |
 | `VAANI_GEMINI_MODEL` | Dictation model override; default `gemini-2.5-flash` |
 | `OPENROUTER_API_KEY` | Optional Jev assistant routing and answers |
 | `VAANI_JEV=0` | Disable Jev |
@@ -116,6 +121,16 @@ Do not put credentials in a command, issue, commit, or screenshot.
 | `VAANI_COMPUTER_USE=1` | Enable experimental Linux computer use with `NVIDIA_API_KEY` |
 | `VAANI_CONFIRM_S` | Action preview time; default 2.5 seconds |
 | `VAANI_CHUNKED_STT=0` | Disable chunked dictation transcription |
+| `VAANI_VAD` | Speech detection: `silero` (default), `energy`, or `off` |
+| `VAANI_UPLOAD_FORMAT=flac` | Send lossless FLAC instead of Opus |
+| `VAANI_STT_ALT_MODEL` | Backup Groq model; default `whisper-large-v3-turbo`, `off` disables |
+| `VAANI_STT_HEDGE_S` | Seconds before a slow request also asks the backup model; default 2.5 |
+| `VAANI_STT_SPECULATE_S` | Pause before the pending audio is transcribed early; default 1.0, `0` disables |
+| `VAANI_ESC_DOUBLE_S` | Esc double-press window; default 0.6 seconds, `0` restores single-press cancel |
+| `VAANI_LEARN=0` | Turn off learning from recent dictations while idle |
+| `VAANI_LEARN_IDLE_S` | Idle time before a learning run; default 300 seconds |
+| `VAANI_LEARN_AGENT` | `auto` (Claude Code, then Codex), `claude`, or `codex` |
+| `VAANI_HINDI_GEMINI=0` | Keep packets that Whisper does not label English on Whisper (default: send them to Gemini) |
 
 Meeting mode uses the model configured in
 [`meeting/gemini.py`](src/vaani/meeting/gemini.py), separately from
@@ -152,7 +167,7 @@ Other keyboards and OS adapters can have different controls.
 | Fn, then one middle-button click | Start hands-free dictation |
 | Fn, then two middle-button clicks | Start hands-free assistant recording |
 | Fn plus middle-button click while hands-free | Stop and process |
-| Esc or pill cancel | Cancel dictation or its processing |
+| Esc twice (within 0.6 seconds) or pill cancel | Cancel dictation or its processing |
 | Pill stop | Stop dictation and process it |
 | TrackPoint middle button plus R | Start a meeting |
 | TrackPoint middle button plus R twice | Stop a meeting and process it |
@@ -166,10 +181,82 @@ Releasing the TrackPoint button does not stop a meeting.
 
 ## Dictation and assistant behavior
 
+For offline dictation, install the `dictation-local` extra. Run `cactus fetch`
+to download the runtime. Place the runtime library and
+[`shruti.cact`](https://huggingface.co/udgamlabs/Shruti) in the
+`dictation-models` directory under Vaani's data directory. On Linux the library
+is `libcactus.so`. Set `VAANI_DICTATION_STT=local` and restart Vaani.
+
+For better English, also add Parakeet and Swift. Vaani then uses Shruti only if
+Parakeet is missing or fails.
+
+| Directory in `dictation-models` | Files | Source |
+|---|---|---|
+| `parakeet` | `encoder.onnx`, `decoder.onnx`, `joiner.onnx`, `tokens.txt` | [Parakeet TDT 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) ONNX export (CC-BY-4.0) |
+| `parakeet` | `language.npz` | English/Hinglish classifier, trained locally; not distributed |
+| `swift` | CTranslate2 model files | [Whisper Hindi2Hinglish Swift](https://huggingface.co/MSpider3/whisper-hindi2hinglish-swift-ct2) (Apache-2.0) |
+
+The Hinglish model avoids or blanks some words. To keep words that you say, add
+`swift/words.json`. It stays on your computer:
+
+```json
+{"prompt": "Darn it, yaar.", "restore": {"\\bdrn\\b": "darn"}}
+```
+
+`prompt` is sample text that contains the words. `restore` maps a regular
+expression for a blanked word to the full word. Restart Vaani after a change.
+
+Parakeet writes English and decides the language of each packet. Swift writes
+Hinglish in Roman letters. It loads when a dictation starts and is released after
+15 idle minutes. Smart dictation also writes spoken
+addresses: “sales handy dot com slash pricing” becomes `saleshandy.com/pricing`.
+Local dictation audio and text stay in `sessions/` for 48 hours.
+
+Local mode transcribes short packets at natural pauses or after eight seconds
+of continuous speech. It finishes the remaining audio after release and keeps
+all microphone audio on the device. Smart dictation
+handles explicit corrections such as “Tuesday, no, Wednesday” before paste.
+Use literal dictation to keep the spoken correction words. Assistant mode
+keeps its configured cloud transcription and routing.
+
 Groq dictation preserves the words and applies light local cleanup. It does
-not use the older smart paraphrase flow. Longer dictations can transcribe
-chunks while capture continues. A failed chunk path falls back to the full
-recording. At ten minutes, Vaani stops capture and processes the recording.
+not use the older smart paraphrase flow. Longer dictations transcribe
+packets of at least ten seconds while capture continues. A failed packet
+falls back to the full recording. At ten minutes, Vaani stops capture and
+processes the recording.
+
+Speech detection (Silero VAD, bundled in `src/vaani/models/`) decides what is
+sent. Packets without speech are not uploaded, because Whisper invents text
+for silence. Long pauses inside a packet are shortened, and soft word endings
+are kept. Uploads use Opus. A pause of one second starts an early
+transcription of the pending audio; if you stop without speaking again, that
+result is pasted at once. If you continue for at least four seconds of speech
+and the early result is ready, a short dictation uploads only the rest when you stop.
+A slow or rate-limited `whisper-large-v3` request
+also asks `whisper-large-v3-turbo`, which has its own Groq quota.
+
+Packets that Whisper does not label English go to Gemini (`GEMINI_API_KEY`,
+`VAANI_GEMINI_MODEL`, default `gemini-2.5-flash`) for natural Latin Hinglish.
+Whisper often labels accented English as Hindi or Marathi and then translates
+it into Hindi; Gemini returns the English that was spoken. These packets take
+about 5 seconds longer. If Gemini fails, the Whisper path runs. Gemini's free
+tier allows Google to use the audio; set `VAANI_HINDI_GEMINI=0` to avoid it.
+
+**Learning from mistakes.** When the desktop has had no keyboard or mouse input
+for five minutes and at least three new dictations exist, Vaani starts a short
+background job (at most five minutes, at most once per 30 minutes). Claude
+Code (`claude -p`, no tools) or, if it fails, Codex (`codex exec`, read-only)
+reviews the new transcripts and proposes fixes for misheard names and terms.
+Vaani accepts a fix only if the wrong form appears in the transcripts and is
+not an ordinary dictionary word, or if re-transcribing the recorded audio
+with the proposed term confirms it. Accepted fixes go to
+`~/.local/share/vaani/learned_vocab.json` and apply to later dictations;
+`~/.config/vaani/vocab.json` overrides them. Each run is logged in
+`~/.local/share/vaani/learning/learn.log`. Transcripts go to the agent's
+provider (Anthropic or OpenAI).
+
+A single Esc press does not cancel: Esc is read globally, and a press meant
+for another app used to delete the dictation. Press Esc twice to cancel.
 
 Gemini dictation is optional. It returns the provider transcript directly,
 without the Groq answer-prefix or cleanup flow. Assistant mode can route that
@@ -193,11 +280,22 @@ configuration and is not required for dictation.
 
 ## Meeting mode
 
-1. Set `GEMINI_API_KEY` locally.
+1. Set `GEMINI_API_KEY` for the Gemini worker or select local transcription below.
 2. Hold the TrackPoint middle button and press R to start.
 3. Use the separate red pill to pause or resume capture.
 4. Press the pill stop button, or use TrackPoint plus R twice, to finish.
 5. Wait for the notification that the transcript is ready.
+
+For local transcription, install the `linux,meeting-cli` extras and set
+`VAANI_MEETING_TRANSCRIPTION=cli`. Cache the multilingual faster-whisper
+`small` model with `python -c 'from faster_whisper.utils import download_model; download_model("small")'`.
+In Vaani's data directory, place the ONNX models in `meeting-models`. Save the
+[pyannote segmentation model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2)
+from the archive as `segmentation.onnx` and the
+[speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)
+as `speaker-embedding.onnx`. Sign in to Codex CLI or Claude Code. The CLI
+receives transcript text for punctuation and capitalization. A failed
+formatting run keeps the local transcript data for the next retry.
 
 The recording cap is four hours of captured time. Pauses do not count toward
 that cap. A warning appears five minutes before the cap.
@@ -222,12 +320,14 @@ remains until you delete it.
 
 ## Data and privacy
 
-Vaani uses cloud services. It is not an offline transcription tool.
+Vaani supports offline dictation and local meeting transcription. Features
+that use cloud services are listed below.
 
 | Data | Destination or local location |
 |---|---|
-| Dictation audio | Groq, or Google when Gemini dictation is enabled |
-| Meeting audio parts | Google Gemini |
+| Dictation audio | Local in local mode, otherwise Groq or Google Gemini |
+| Meeting audio parts | Local in CLI mode, Google Gemini in Gemini mode |
+| Meeting transcript in CLI mode | Codex CLI or Claude Code for text formatting |
 | Assistant text and context | Configured OpenRouter, Hermes, Codex, or computer-use provider |
 | Raw and final dictation text | `~/.local/share/vaani/history.sqlite3` |
 | Dictation chunk audio and text | `~/.local/share/vaani/sessions/` |

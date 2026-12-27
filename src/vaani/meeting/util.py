@@ -28,6 +28,16 @@ def gemini_key() -> str | None:
     return None
 
 
+def meeting_transcription_enabled() -> bool:
+    return os.environ.get("VAANI_MEETING_TRANSCRIPTION", "1").strip().casefold() not in {
+        "0", "false", "no", "off",
+    }
+
+
+def meeting_transcription_uses_cli() -> bool:
+    return os.environ.get("VAANI_MEETING_TRANSCRIPTION", "").strip().casefold() == "cli"
+
+
 def notify(title: str, body: str, *, sticky: bool = False) -> None:
     argv = ["notify-send", "-a", "Vaani", *(["-u", "critical"] if sticky else []), title, body]
     try:

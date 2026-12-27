@@ -14,17 +14,39 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
-from .job import find_jobs
+from .job import TERMINAL, MeetingJob, find_jobs, next_retry_at
 from .recorder import MAX_MEETING_S, WARN_BEFORE_MAX_S, MeetingRecorder
-from .util import notify
+from .util import meeting_transcription_enabled, meeting_transcription_uses_cli, notify
 
 LOGGER = logging.getLogger("vaani")
 
-RETRY_CHECK_S = 30 * 60
+RETRY_CHECK_S = 30 * 60  # idle: no job waiting for a worker
+RETRY_POLL_S = 5 * 60  # a job is being processed: notice a new long pause soon
+# Spawn this long after a retry_after, so a worker already sleeping through
+# the pause (it wakes 1-5 s after, worker.JITTER_S) takes the job first.
+RETRY_GRACE_S = 15.0
+RETRY_MIN_S = 5.0
 TICK_S = 0.05  # pill waveform + button poll
+
+
+def retry_delay(jobs: list[MeetingJob], now: float) -> float:
+    """Seconds until the retry loop should look again.
+
+    Wakes at the earliest pending ``retry_after`` (plus grace) instead of a
+    fixed 30 min, so a 60 s free-tier pause no longer becomes a 30 min wait.
+    """
+    pending = [job for job in jobs if job.state not in TERMINAL]
+    if not pending:
+        return RETRY_CHECK_S
+    delay = RETRY_POLL_S if any(job.retry_after <= now for job in pending) else RETRY_CHECK_S
+    wake = next_retry_at(pending, now)
+    if wake is not None:
+        delay = min(delay, wake - now + RETRY_GRACE_S)
+    return max(RETRY_MIN_S, delay)
 
 
 class MeetingControl:
@@ -50,6 +72,7 @@ class MeetingControl:
         self.max_s = max_s
         self._warned = False
         self._stop = threading.Event()
+        self._kick = threading.Event()  # re-plan the retry loop (worker spawned / shutdown)
 
     @property
     def active(self) -> bool:
@@ -149,8 +172,12 @@ class MeetingControl:
             return False
         self._logger.info("event=meeting_finish reason=%s", reason)
         self._sound("stop")
-        notify("Meeting saved", "Transcribing in the background; you'll get a notification.")
-        self._spawn()
+        if meeting_transcription_enabled():
+            notify("Meeting saved", "Transcribing in the background; you'll get a notification.")
+            self._spawn()
+            self._kick.set()  # retry loop: a job is pending now, re-plan its next check
+        else:
+            notify("Meeting saved", f"Transcription is paused. Audio saved in {job.dir}")
         return True
 
     def _loop(self, token: int) -> None:
@@ -185,12 +212,29 @@ class MeetingControl:
         closed = self.recorder.adopt()
         if self.recorder.active:
             self._begin_session()
-        if closed or any(job.due() for job in find_jobs(self.root)):
+        if not meeting_transcription_enabled():
+            return
+        local = meeting_transcription_uses_cli()
+        if closed or any(
+            (local and job.state not in TERMINAL and job.transcription_backend != "cli") or job.due()
+            for job in find_jobs(self.root)
+        ):
             self._spawn()
         threading.Thread(target=self._retry_loop, daemon=True, name="vaani-meeting-retry").start()
 
     def _retry_loop(self) -> None:
-        while not self._stop.wait(RETRY_CHECK_S):
+        """Spawn a worker when a paused job comes due (see :func:`retry_delay`)."""
+        while not self._stop.is_set():
+            try:
+                delay = retry_delay(find_jobs(self.root), time.time())
+            except Exception:
+                delay = RETRY_CHECK_S
+            kicked = self._kick.wait(delay)
+            self._kick.clear()
+            if self._stop.is_set():
+                return
+            if kicked:
+                continue  # a worker was just spawned; only re-plan
             try:
                 if any(job.due() for job in find_jobs(self.root)):
                     self._spawn()
@@ -200,6 +244,7 @@ class MeetingControl:
     def shutdown(self) -> None:
         # Deliberately leaves a running meeting recording; the next start adopts it.
         self._stop.set()
+        self._kick.set()
         if self.pill is not None:
             self.pill.hide()
 

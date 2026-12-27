@@ -115,3 +115,27 @@ def test_start_reuses_answer_indicator_and_flips_to_recording(tmp_path):
     fb.play("start")
     assert fb.indicator is first
     assert read_phase(fb.phase_path) == "recording"
+
+
+def test_stop_and_processing_make_no_sound():
+    calls = []
+
+    def run(*a, **kw):
+        calls.append(a)
+        return SimpleNamespace(returncode=0)
+
+    fb = Feedback(runner=run, beeper=lambda: calls.append("beep"))
+    assert fb._play_sound("processing") and fb._play_sound("stop")
+    assert calls == []
+
+
+def test_error_category_plays_failure_sound_not_complete_chime(monkeypatch):
+    monkeypatch.setattr("vaani.platform.linux.feedback.Path.is_file", lambda self: False)
+    calls = []
+
+    def run(argv, **_kw):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    assert Feedback(runner=run, beeper=lambda: None)._play_sound("network")
+    assert calls == [["canberra-gtk-play", "-i", "dialog-error"]]
