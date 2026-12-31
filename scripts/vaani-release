@@ -34,9 +34,18 @@ restart_vaani() {
         pgrep -f '^parec .*--file-format=wav' >/dev/null 2>&1 || break
         sleep 1
     done
+    local service=""
+    systemctl --user cat vaani.service >/dev/null 2>&1 && service=1
+    [ -n "$service" ] && systemctl --user stop vaani.service 2>/dev/null
     pkill -f '^\.venv/bin/python -m vaani$' 2>/dev/null || true
-    sleep 1.5
-    setsid -f "$HOME/.local/bin/vaani-start" >/dev/null 2>&1 < /dev/null
+    # vaani-start exits at once if it still sees the old process.
+    for _ in $(seq 1 20); do [ -z "$(running_pid)" ] && break; sleep 0.5; done
+    if [ -n "$service" ]; then
+        systemctl --user reset-failed vaani.service 2>/dev/null || true
+        systemctl --user start vaani.service
+    else
+        setsid -f "$HOME/.local/bin/vaani-start" >/dev/null 2>&1 < /dev/null
+    fi
     sleep 3
     local pid
     pid="$(running_pid)"

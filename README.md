@@ -363,15 +363,28 @@ Install the launchers explicitly:
 
 ```bash
 mkdir -p "$HOME/.local/bin" "$HOME/.config/autostart"
-for script in vaani-start vaani-toggle vaani-assistant vaani-cancel vaani-release; do
+for script in vaani-start vaani-launch vaani-toggle vaani-assistant vaani-cancel vaani-release; do
   install -m 755 "scripts/$script" "$HOME/.local/bin/$script"
 done
+mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/share/applications" \
+  "$HOME/.local/share/icons/hicolor/scalable/apps"
+install -m 644 packaging/systemd/user/vaani.service "$HOME/.config/systemd/user/"
+install -m 644 data/vaani.svg "$HOME/.local/share/icons/hicolor/scalable/apps/vaani.svg"
+sed "s|^Exec=vaani-launch|Exec=$HOME/.local/bin/vaani-launch|" data/vaani.desktop \
+  > "$HOME/.local/share/applications/vaani.desktop"
+sed "s|^Exec=vaani-launch|Exec=$HOME/.local/bin/vaani-launch|" data/vaani-autostart.desktop \
+  > "$HOME/.config/autostart/com.gaurav.vaani.desktop"
+systemctl --user daemon-reload
 ```
+
+Vaani then appears in the app search (press Super and type "Vaani"). Opening it
+starts Vaani and shows "Vaani is on" for a few seconds, or "Vaani is already
+on". Vaani runs as the `vaani` user service: it starts again by itself after a
+crash or a low-memory kill. `systemctl --user stop vaani` stops it.
 
 Set `VAANI_DEV_DIR` to the clone path when you use the release command from
 another location. Review the default paths in `scripts/vaani-start` before
-use on a new machine. The desktop file is in `data/vaani-autostart.desktop`;
-set its `Exec` field to your installed launcher before you copy it to autostart.
+use on a new machine.
 
 ```bash
 VAANI_DEV_DIR="$PWD" vaani-release --status

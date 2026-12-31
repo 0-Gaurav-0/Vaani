@@ -1,0 +1,16 @@
+[Unit]
+Description=Vaani voice dictation
+PartOf=graphical-session.target
+After=graphical-session.target
+# Give up after 5 crashes in 5 minutes instead of looping.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/vaani-start
+# Restart after a crash or a low-memory kill; a normal stop stays stopped.
+Restart=on-failure
+RestartSec=10
+# Stop only Vaani itself, not the apps and browser tabs it opened.
+KillMode=process

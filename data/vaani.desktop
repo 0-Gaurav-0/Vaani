@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vaani
+GenericName=Voice dictation
+Comment=Start voice dictation and the assistant
+Keywords=voice;dictation;speech;microphone;assistant;vani;
+Exec=vaani-launch
+Icon=vaani
+Terminal=false
+StartupNotify=false
+Categories=Utility;Accessibility;

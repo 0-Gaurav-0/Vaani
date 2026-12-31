@@ -1,0 +1,24 @@
+#!/bin/sh
+# App-grid and autostart entry point. Starts Vaani as the `vaani` user service,
+# so it comes back by itself if it crashes or the system stops it for memory.
+#   vaani-launch           start, then show "Vaani is on" (or "already on")
+#   vaani-launch --quiet   start without a notice (login autostart)
+set -u
+
+running() { pgrep -f '^\.venv/bin/python -m vaani$' >/dev/null 2>&1; }
+notice() {
+    notify-send -a Vaani -i vaani -t 3000 -h int:transient:1 \
+        -h string:desktop-entry:vaani "$1" "$2" >/dev/null 2>&1 || true
+}
+
+if running; then
+    [ "${1:-}" = "--quiet" ] || notice "Vaani is already on" "Hold the middle button to dictate."
+    exit 0
+fi
+# The daemon shows "Vaani is on" when it is ready, then removes this flag.
+[ "${1:-}" = "--quiet" ] || : > "${XDG_RUNTIME_DIR:-/tmp}/vaani-announce"
+if systemctl --user cat vaani.service >/dev/null 2>&1; then
+    systemctl --user reset-failed vaani.service >/dev/null 2>&1 || true
+    exec systemctl --user start vaani.service
+fi
+exec setsid -f "$HOME/.local/bin/vaani-start" >/dev/null 2>&1 < /dev/null
