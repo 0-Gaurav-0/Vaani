@@ -7,8 +7,8 @@ set -u
 
 running() { pgrep -f '^\.venv/bin/python -m vaani$' >/dev/null 2>&1; }
 notice() {
-    notify-send -a Vaani -i vaani -t 3000 -h int:transient:1 \
-        -h string:desktop-entry:vaani "$1" "$2" >/dev/null 2>&1 || true
+    # No desktop-entry hint: with it, GNOME 46 drops the banner.
+    notify-send -a Vaani -i vaani -t 3000 -h int:transient:1 "$1" "$2" >/dev/null 2>&1 || true
 }
 
 if running; then

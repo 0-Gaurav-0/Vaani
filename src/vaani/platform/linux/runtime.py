@@ -40,8 +40,9 @@ def announce_ready(logger, runtime_dir: str | None = None) -> bool:
         return False
     try:
         subprocess.Popen(
+            # No desktop-entry hint: with it, GNOME 46 drops the banner.
             ["notify-send", "-a", "Vaani", "-i", "vaani", "-t", "3000", "-h", "int:transient:1",
-             "-h", "string:desktop-entry:vaani", "Vaani is on", "Hold the middle button to dictate."],
+             "Vaani is on", "Hold the middle button to dictate."],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except OSError as exc:
