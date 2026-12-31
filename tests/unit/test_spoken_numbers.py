@@ -33,6 +33,16 @@ from vaani.spoken_numbers import format_spoken_numbers
     ("press two three", "press 2 3"),
     ("ids two, three, six", "ids 2, 3, 6"),
     ("zero errors", "0 errors"),
+    ("around two fifty orders", "around 250 orders"),
+    ("at two fifty dollars", "at 250 dollars"),
+    ("by five thirty we leave", "by 5:30 we leave"),
+    ("wait five ten minutes", "wait 5 10 minutes"),
+    ("a thirty second timeout", "a 30 second timeout"),
+    ("the twenty second of May", "the 22nd of May"),
+    ("twenty thirty mailboxes", "20 30 mailboxes"),
+    ("nineteen ninety nine", "1999"),
+    ("step one of the process", "step 1 of the process"),
+    ("question one is about", "question 1 is about"),
 ])
 def test_spoken_numbers_become_digits(said, written):
     assert format_spoken_numbers(said) == written
@@ -52,6 +62,16 @@ def test_spoken_numbers_become_digits(said, written):
     "kal do baje milte hain",
     "open example.com/two",
     "a lot of people",
+    "on this page one button is missing",
+    "ship the release. One more reason",
 ])
 def test_words_that_are_not_numbers_stay(text):
     assert format_spoken_numbers(text) == text
+
+
+@pytest.mark.parametrize(("said", "written"), [
+    ("I added two and one of them failed", "I added 2 and one of them failed"),
+    ("there are three one is for orders", "there are 3 one is for orders"),
+])
+def test_one_beside_a_number_can_still_be_a_pronoun(said, written):
+    assert format_spoken_numbers(said) == written
