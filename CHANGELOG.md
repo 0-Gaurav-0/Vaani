@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-31 numbers, app launcher and pill
+
+### Added
+
+- Smart local dictation writes spoken numbers as digits: "three to one" -> "3 to 1",
+  "question twenty seven" -> "question 27", "five point five" -> "5.5",
+  "fifty percent" -> "50%". "one" stays a word unless it is clearly a number
+  ("step one", "one dollar", "one or two"). On 400 older dictations it made 266
+  changes and no wrong "1".
+- Vaani is in the app search (Super, then "Vaani"), with its own icon. Opening
+  it shows "Vaani is on" for a few seconds, or "Vaani is already on".
+- Vaani runs as the `vaani` user service and starts again by itself after a
+  crash or a low-memory kill. Login autostart and releases use the service.
+
+### Changed
+
+- The pill is flat smoked black instead of shiny glass. Both buttons have the
+  same size and style and sit on the centres of the rounded ends, so the gap
+  around them is even. The timer is centred and no longer tinted blue.
+
+### Fixed
+
+- Pausing a meeting no longer hides the meeting pill after 1.5 seconds.
+
 ## 2026-12-26 local Parakeet dictation
 
 Measured on 53 archived English dictations (5,838 words, Groq text as reference).

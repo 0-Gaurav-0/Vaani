@@ -1,7 +1,8 @@
 """Linux floating recording indicator — transparent GTK4 overlay.
 
-Glass capsule (translucent body, sheen, rim light, soft shadow) drawn with
-cairo; Mutter on X11 cannot blur behind client windows, so the glass is faked.
+Smoked capsule (flat translucent black body, thin hairline, soft shadow)
+drawn with cairo. Mutter on X11 cannot blur behind client windows, so the body
+is dark enough to read on any background.
 Positions via X11 (python-xlib or ctypes libX11) as an override-redirect window
 so Mutter cannot leave it stuck at (0,0). Defaults to center-bottom of the
 primary monitor; position is remembered relative to its monitor so display
@@ -69,11 +70,14 @@ ANSWER_TOP = 20.0
 ANSWER_TEXT_BOTTOM_PAD = 16.0
 ANSWER_RADIUS = 18.0
 ANSWER_ANIM_MS = 280
-# ---- look (glass capsule) ----
+# ---- look (smoked capsule) ----
 FONT = "Ubuntu"
 MONO_FONT = "Ubuntu Mono"
-GLASS_TOP = (0.17, 0.18, 0.22, 0.74)
-GLASS_BOTTOM = (0.05, 0.05, 0.07, 0.86)
+BODY_TOP = (0.075, 0.075, 0.085, 0.86)
+BODY_BOTTOM = (0.035, 0.035, 0.045, 0.90)
+# Both buttons: same size, centred on the capsule's end caps.
+BUTTON_R = 12.0
+BUTTON_GAP = 10.0  # between a button and the waveform
 DICTATION_ACCENT = (0.96, 0.96, 0.97)
 ASSISTANT_ACCENT = (0.66, 0.55, 0.98)  # violet
 MEETING_ACCENT = (0.98, 0.40, 0.38)  # red: "recording a meeting"
@@ -1430,13 +1434,12 @@ def run_gtk(
         def _draw_glass(
             cr, x: float, y: float, w: float, h: float, r: float, a: float, border=None
         ) -> None:
-            """Frosted-glass slab: shadow, tinted body, sheen, rim light, hairline."""
+            """Smoked slab: soft shadow, flat dark body, even hairline."""
             if a <= 0.01 or w <= 1 or h <= 1:
                 return
             r = max(0.0, min(r, w / 2.0, h / 2.0))
-            accent = _accent()
 
-            # Soft drop shadow outside the shape only (glass stays see-through).
+            # Soft drop shadow outside the shape only.
             cr.save()
             cr.rectangle(x - P, y - P, w + 2 * P, h + 2 * P)
             _rounded_rect(cr, x, y, w, h, r)
@@ -1451,45 +1454,21 @@ def run_gtk(
                 cr.fill()
             cr.restore()
 
-            # Body: cool smoked glass, lighter at the top.
+            # Body: near-black, a touch lighter at the top. No sheen, no glow.
             _rounded_rect(cr, x, y, w, h, r)
             body = cairo.LinearGradient(0, y, 0, y + h)
-            body.add_color_stop_rgba(0.0, *GLASS_TOP[:3], GLASS_TOP[3] * a)
-            body.add_color_stop_rgba(1.0, *GLASS_BOTTOM[:3], GLASS_BOTTOM[3] * a)
+            body.add_color_stop_rgba(0.0, *BODY_TOP[:3], BODY_TOP[3] * a)
+            body.add_color_stop_rgba(1.0, *BODY_BOTTOM[:3], BODY_BOTTOM[3] * a)
             cr.set_source(body)
-            cr.fill_preserve()
-            # Faint accent glow pooled at the bottom center.
-            tint = cairo.RadialGradient(x + w / 2.0, y + h, 0, x + w / 2.0, y + h, max(w, h) * 0.6)
-            tint.add_color_stop_rgba(0.0, accent[0], accent[1], accent[2], 0.10 * a)
-            tint.add_color_stop_rgba(1.0, accent[0], accent[1], accent[2], 0.0)
-            cr.set_source(tint)
-            cr.fill_preserve()
-
-            # Specular sheen across the upper half.
-            cr.save()
-            cr.clip()
-            sheen_h = h * 0.5 if h <= w else min(h * 0.5, w * 1.2)
-            sheen = cairo.LinearGradient(0, y, 0, y + sheen_h)
-            sheen.add_color_stop_rgba(0.0, 1, 1, 1, 0.16 * a)
-            sheen.add_color_stop_rgba(1.0, 1, 1, 1, 0.015 * a)
-            _rounded_rect(cr, x + 1.0, y + 1.0, w - 2.0, sheen_h, max(0.0, r - 1.0))
-            cr.set_source(sheen)
             cr.fill()
-            cr.restore()
 
-            # Rim light: bright top edge, dim sides, soft bounce at the bottom.
+            # Even hairline inside, dark edge outside for bright backgrounds.
             _rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(0.0, r - 0.5))
-            rim = cairo.LinearGradient(0, y, 0, y + h)
-            rim.add_color_stop_rgba(0.0, 1, 1, 1, 0.42 * a)
-            rim.add_color_stop_rgba(0.35, 1, 1, 1, 0.08 * a)
-            rim.add_color_stop_rgba(0.75, 1, 1, 1, 0.05 * a)
-            rim.add_color_stop_rgba(1.0, 1, 1, 1, 0.18 * a)
-            cr.set_source(rim)
+            cr.set_source_rgba(1, 1, 1, 0.10 * a)
             cr.set_line_width(1.0)
             cr.stroke()
-            # Dark hairline so the edge holds on bright backgrounds.
             _rounded_rect(cr, x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5)
-            cr.set_source_rgba(0, 0, 0, 0.30 * a)
+            cr.set_source_rgba(0, 0, 0, 0.35 * a)
             cr.set_line_width(1.0)
             cr.stroke()
             if border is not None:
@@ -1549,21 +1528,23 @@ def run_gtk(
                 cr.translate(HEIGHT, 0)
                 cr.rotate(math.pi / 2.0)
 
-            # Left / top: cancel — small glass bead with an ✕.
-            btn_r = 12.0
-            lx = cap_x + 5.0 + btn_r
+            # Text without colour fringes (subpixel AA tints the timer blue).
+            font_options = cairo.FontOptions()
+            font_options.set_antialias(cairo.ANTIALIAS_GRAY)
+            cr.set_font_options(font_options)
+
+            # Buttons sit on the centres of the end caps, so the gap around
+            # each one is the same at the end as at the top and bottom.
+            btn_r = BUTTON_R
+            lx = cap_x + cap_h / 2.0
+            rx = cap_x + cap_w - cap_h / 2.0
+
+            # Left / top: cancel (✕), or pause/resume for a meeting.
             sq = _draw_button_feedback(cr, lx, cy, btn_r, "left", ca)
             r_ = btn_r * sq
-            bead = cairo.LinearGradient(0, cy - r_, 0, cy + r_)
-            bead.add_color_stop_rgba(0.0, 1, 1, 1, 0.20 * ca)
-            bead.add_color_stop_rgba(1.0, 1, 1, 1, 0.06 * ca)
-            cr.set_source(bead)
+            cr.set_source_rgba(1, 1, 1, 0.12 * ca)
             cr.arc(lx, cy, r_, 0, 2 * math.pi)
             cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.22 * ca)
-            cr.set_line_width(0.8)
-            cr.arc(lx, cy, r_ - 0.4, math.pi * 1.1, math.pi * 1.9)
-            cr.stroke()
             cr.set_source_rgba(0.95, 0.95, 0.97, 0.92 * ca)
             cr.set_line_width(1.6)
             cr.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -1590,11 +1571,10 @@ def run_gtk(
                 cr.stroke()
 
             # Right / bottom: stop (recording) / cancel-able spinner (processing).
-            rx = cap_x + cap_w - 5.0 - btn_r
             sq = _draw_button_feedback(cr, rx, cy, btn_r, "right", ca)
             r_ = btn_r * sq
             if phase == "processing":
-                cr.set_source_rgba(1, 1, 1, 0.09 * ca)
+                cr.set_source_rgba(1, 1, 1, 0.12 * ca)
                 cr.arc(rx, cy, r_, 0, 2 * math.pi)
                 cr.fill()
                 start = (now * 5.0) % (2 * math.pi)
@@ -1610,30 +1590,21 @@ def run_gtk(
                 btn_col = accent
                 if warn:
                     btn_col = DANGER_ACCENT if warn == 2 else WARN_ACCENT
-                # Lit-from-above jewel button.
-                jewel = cairo.RadialGradient(rx, cy - r_ * 0.7, 0, rx, cy, r_ * 1.15)
-                lift = [min(1.0, c + 0.10) for c in btn_col]
-                jewel.add_color_stop_rgba(0.0, lift[0], lift[1], lift[2], 0.98 * ca)
-                jewel.add_color_stop_rgba(1.0, btn_col[0] * 0.80, btn_col[1] * 0.80, btn_col[2] * 0.80, 0.98 * ca)
-                cr.set_source(jewel)
+                cr.set_source_rgba(btn_col[0], btn_col[1], btn_col[2], 0.94 * ca)
                 cr.arc(rx, cy, r_, 0, 2 * math.pi)
                 cr.fill()
-                cr.set_source_rgba(1, 1, 1, 0.45 * ca)
-                cr.set_line_width(0.8)
-                cr.arc(rx, cy, r_ - 0.5, math.pi * 1.15, math.pi * 1.85)
-                cr.stroke()
                 cr.set_source_rgba(0.06, 0.06, 0.07, 0.92 * ca)
                 side = 7.0 * sq
                 _rounded_rect(cr, rx - side / 2, cy - side / 2, side, side, 1.8)
                 cr.fill()
 
             # Timer: hands-free always; otherwise after TIMER_AFTER_S; countdown when warning.
-            inner_left = lx + btn_r + 9.0
-            inner_right = rx - btn_r - 9.0
+            inner_left = lx + btn_r + BUTTON_GAP
+            inner_right = rx - btn_r - BUTTON_GAP
             sess = state.get("session") or {}
             elapsed = _elapsed()
             label = None
-            label_col = (0.78, 0.78, 0.82)
+            label_col = (0.86, 0.86, 0.89)
             if phase == "recording" and elapsed > 0:
                 if warn:
                     remaining = float(sess.get("max_s") or 0.0) - elapsed
@@ -1656,13 +1627,13 @@ def run_gtk(
                     cr.save()
                     cr.translate(tcx, cy)
                     cr.rotate(-math.pi / 2.0)
-                    cr.move_to(-ext.x_advance / 2.0, ext.height / 2.0 - 0.5)
+                    cr.move_to(-ext.x_advance / 2.0, -(ext.y_bearing + ext.height / 2.0))
                     cr.show_text(label)
                     cr.restore()
                     inner_right -= slot + 4.0
                 else:
                     tx = inner_right - ext.x_advance
-                    cr.move_to(tx, cy + ext.height / 2.0 - 0.5)
+                    cr.move_to(tx, cy - (ext.y_bearing + ext.height / 2.0))
                     cr.show_text(label)
                     inner_right = tx - 7.0
                 if sess.get("handsfree") and not warn:
@@ -1858,7 +1829,10 @@ def run_gtk(
             except Exception:
                 pass
             # Stay visible: the daemon's next phase (processing / idle) drives the
-            # pill. Only hide locally if the daemon never reacts.
+            # pill. Only hide locally if the daemon never reacts. Pause and
+            # resume keep the phase, so they must never arm this.
+            if action in ("pause", "resume"):
+                return
             clicked_phase = read_phase(phase_path)
 
             def _fallback() -> bool:
