@@ -29,17 +29,26 @@ _ORDINALS = {
 _NUMBER = {*_UNITS, *_TEENS, *_TENS, "hundred", "thousand"}
 # Words after which a lone "one" is a number: "step one", "number one".
 _LABELS = frozenset(
-    "question step phase number option version release page chapter item level tier round part "
-    "slide section line row column room floor gate grade rank day week sprint iteration milestone "
-    "episode season stage module lesson unit task issue ticket bug".split()
+    "question step phase number option version release chapter level tier round slide line column "
+    "room floor gate grade rank sprint iteration milestone episode season stage module lesson unit "
+    "ticket bug".split()
 )
 # Words before which a lone "one" is a number: "one dollar".
 _ONE_UNITS = frozenset(
     "dollar dollars rupee rupees rs usd inr percent credit credits gb mb tb kb lakh crore "
     "million billion".split()
 )
+# After these, a "one" beside another number is still a pronoun:
+# "two and one of them failed", "there are three one is for orders".
+_PRONOUN_NEXT = frozenset(
+    "of more thing things by another other is was has had will can could would should does did "
+    "may might must which who that".split()
+)
+_MONTHS = frozenset(
+    "january february march april may june july august september october november december".split()
+)
 _CONNECTOR = re.compile(r"\s+(?:to|or|and|out of|through|till|until)\s+|\s*-\s*", re.I)
-_TIME_BEFORE = frozenset("at by around till until before after from".split())
+_TIME_BEFORE = frozenset("at by till until".split())
 _TIME_AFTER = frozenset("am pm".split())
 _DURATION = frozenset("second seconds sec secs minute minutes min mins hour hours hrs".split())
 _WORD = re.compile(r"[A-Za-z]+")
@@ -177,16 +186,17 @@ def format_spoken_numbers(text: str) -> str:
                 prev.fixed, prev.last = digits, g.last
                 prev.words = prev.words + g.words
                 continue
-        if prev.words in (["nineteen"], ["twenty"]) and two_digit(g):
+        if (prev.words == ["nineteen"] and two_digit(g)) or (prev.words == ["twenty"] and 20 <= g.value < 30):
             prev.fixed, prev.last, prev.words = f"{prev.value}{g.value}", g.last, prev.words + g.words
             continue
+        after = word(g.last + 1)
+        counted = after in _DURATION or after in _ONE_UNITS or (len(after) > 3 and after.endswith("s"))
         if len(prev.words) == 1 and not prev.fixed and 1 <= prev.value <= 12 and two_digit(g) and g.value < 60 and (
-            word(g.last + 1) not in _DURATION
-            and (word(prev.first - 1) in _TIME_BEFORE or word(g.last + 1) in _TIME_AFTER)
+            after in _TIME_AFTER or (word(prev.first - 1) in _TIME_BEFORE and not counted)
         ):
             prev.fixed, prev.last, prev.words = f"{prev.value}:{g.value}", g.last, prev.words + g.words
             continue
-        if prev.digit and prev.value and two_digit(g):
+        if prev.digit and prev.value and two_digit(g) and g.value >= 20:
             prev.fixed, prev.last, prev.words = str(prev.value * 100 + g.value), g.last, prev.words + g.words
             continue
         merged.append(g)
@@ -242,16 +252,21 @@ def format_spoken_numbers(text: str) -> str:
         replacement = _digits(g)
         if not g.fixed:
             after = word(g.last + 1)
+            # "second" is also a unit: "thirty second timeout" stays a duration.
+            ordinal_second = word(g.first - 1) in _MONTHS or word(g.last + 2) == "of"
             if (
                 after in _ORDINALS and g.value >= 20 and g.value % 10 == 0 and not g.decimals
                 and text[end : matches[g.last + 1].start()].isspace()
+                and (after != "second" or ordinal_second)
             ):
                 # "twenty first" -> 21st
                 value = g.value + _ORDINALS[after]
                 suffix = {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
                 replacement, end = f"{value}{suffix}", matches[g.last + 1].end()
             elif g.lone_one and not (
-                word(g.first - 1) in _LABELS or after in _ONE_UNITS or number_beside(g, index)
+                (word(g.first - 1) in _LABELS and text[matches[g.first - 1].end() : start].isspace())
+                or after in _ONE_UNITS
+                or (after not in _PRONOUN_NEXT and number_beside(g, index))
             ):
                 continue
         tail = re.match(r"\s+per\s*cent\b", text[end:], re.I)

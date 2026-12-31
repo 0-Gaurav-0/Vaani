@@ -23,6 +23,9 @@
 ### Fixed
 
 - Pausing a meeting no longer hides the meeting pill after 1.5 seconds.
+- Numbers: "around two fifty orders" is 250, not 2:50; "thirty second timeout"
+  stays a duration; "twenty thirty" is not a year; "one" after a sentence break
+  or before "of"/"is" stays a word.
 
 ## 2026-12-26 local Parakeet dictation
 
