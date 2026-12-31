@@ -28,6 +28,30 @@ from .feedback import LinuxFeedback
 from ...jev import JevClient, jev_enabled, jev_first, jev_groq_fallback
 
 
+ANNOUNCE_FLAG = "vaani-announce"
+
+
+def announce_ready(logger, runtime_dir: str | None = None) -> bool:
+    """Show "Vaani is on" once when the app launcher asked for it."""
+    flag = os.path.join(runtime_dir or os.environ.get("XDG_RUNTIME_DIR") or "/tmp", ANNOUNCE_FLAG)
+    try:
+        os.unlink(flag)
+    except OSError:
+        return False
+    try:
+        subprocess.Popen(
+            # No desktop-entry hint: with it, GNOME 46 drops the banner.
+            ["notify-send", "-a", "Vaani", "-i", "vaani", "-t", "3000", "-h", "int:transient:1",
+             "Vaani is on", "Hold the middle button to dictate."],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError as exc:
+        logger.warning("event=announce_failed detail=%s", type(exc).__name__)
+        return False
+    logger.info("event=announced_ready")
+    return True
+
+
 def _build_jev(logger):
     """Jev brain on OpenRouter when OPENROUTER_API_KEY is set (else None)."""
     if not jev_enabled():
@@ -407,6 +431,7 @@ def _run_x11(settings: Settings) -> int:
             "agent handoffs dismiss the pill when Hermes accepts the task"
             + (("; " + "; ".join(extras)) if extras else "")
         )
+        announce_ready(logger)
         print(
             "Vaani hotkeys ready (ThinkPad middle button):\n"
             "  Hold middle button              → smart dictation\n"

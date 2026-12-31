@@ -76,3 +76,17 @@ def test_launch_uses_first_installed_executable_without_shell(monkeypatch):
 def test_missing_application_returns_visible_error(monkeypatch):
     monkeypatch.setattr("vaani.apps.shutil.which", lambda name: None)
     assert launch_app(AppTarget("Example", ("missing",))).startswith("Unable to open Example")
+
+
+def test_vaani_own_launcher_is_not_an_app_the_assistant_opens(tmp_path, monkeypatch):
+    from vaani import xdg_apps
+
+    (tmp_path / "vaani.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Vaani\nExec=vaani-launch\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(xdg_apps, "_desktop_dirs", lambda: (tmp_path,))
+    xdg_apps.clear_desktop_cache()
+    try:
+        assert xdg_apps.resolve_desktop_app("vaani") is None
+    finally:
+        xdg_apps.clear_desktop_cache()
