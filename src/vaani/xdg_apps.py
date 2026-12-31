@@ -125,6 +125,11 @@ def _contains_phrase(text: str, phrase: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text) is not None
 
 
+# Vaani's own launcher: the assistant never needs to open the running Vaani,
+# and "open Vaani project" must reach the project finder, not this app.
+_OWN_DESKTOP_IDS = frozenset({"vaani", "com.gaurav.vaani"})
+
+
 @lru_cache(maxsize=1)
 def load_desktop_apps() -> tuple[DesktopApp, ...]:
     apps: list[DesktopApp] = []
@@ -138,7 +143,7 @@ def load_desktop_apps() -> tuple[DesktopApp, ...]:
             continue
         for path in paths:
             entry = _parse_desktop(path)
-            if entry is None or entry.desktop_id in seen_ids:
+            if entry is None or entry.desktop_id in seen_ids or entry.desktop_id in _OWN_DESKTOP_IDS:
                 continue
             seen_ids.add(entry.desktop_id)
             apps.append(entry)
