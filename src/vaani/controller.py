@@ -57,6 +57,7 @@ from .session_archive import SessionArchive, preserve_recording
 from .stt_chunks import ChunkedTranscriber, chunked_stt_enabled
 from .local_dictation import LocalDictation
 from .spoken_corrections import apply_spoken_corrections
+from .spoken_numbers import format_spoken_numbers
 from .spoken_urls import format_spoken_urls
 from . import vad
 
@@ -859,7 +860,7 @@ class Controller:
             # (Cleanup was translating / paraphrasing Hinglish mixes.)
             if not answered_via_prefix:
                 if local_stt is not None and self.mode == DictationMode.SMART.value:
-                    final = format_spoken_urls(apply_spoken_corrections(raw))
+                    final = format_spoken_numbers(format_spoken_urls(apply_spoken_corrections(raw)))
                 cleaned = light_local_cleanup(final)
                 if cleaned:
                     final = cleaned
